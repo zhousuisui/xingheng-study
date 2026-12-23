@@ -1,0 +1,25 @@
+name: Sync Render backend files
+on:
+  push:
+    paths:
+      - '.github/workflows/sync-backend.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download backend files
+        run: |
+          curl -fsSL --retry 3 --max-time 120 -o server.js https://aka.doubaocdn.com/s/ggcKzrtxtk
+          curl -fsSL --retry 3 --max-time 120 -o package.json https://aka.doubaocdn.com/s/aPHVvQGPX6
+          node --check server.js
+          ls -lh server.js package.json
+      - name: Commit files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add server.js package.json
+          git diff --cached --quiet || (git commit -m "Add Render backend files" && git push)
