@@ -1,0 +1,13 @@
+{
+  "name": "xingheng-study",
+  "version": "3.2.0",
+  "private": true,
+  "description": "星衡 · 高中学习站 自建全栈服务器（静态站点 + 多设备同步 API + 真实多人社区）",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
