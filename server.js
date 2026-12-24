@@ -41,8 +41,14 @@ const REASONS = ['垃圾广告', '不实信息', '人身攻击', '侵权抄袭',
 const PRESENCE_TTL_MS = 20000;
 const PRESENCE_KEEP_MS = 600000;
 const PRESENCE = new Map();
+const VOICE_TTL_MS = 10000;
+const VOICE_RING_TTL_MS = 40000;
+const VOICE_MAX_CALL_MS = 4 * 3600000;
+const VOICE_MSG_TTL_MS = 60000;
+const VOICE_STORE_ID = 2;
 const EXAM_TICKET_TTL = 20 * 60 * 1000;
 const EXAM_TICKET_SECRET = String(process.env.EXAM_TICKET_SECRET || SUPABASE_SERVICE_ROLE_KEY || 'xingheng-local-exam-ticket-secret');
+const VOICE_TOKEN_SECRET = String(process.env.VOICE_TOKEN_SECRET || EXAM_TICKET_SECRET);
 function b64url(buf) { return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
 function signExamTicket(payload) {
   const body = b64url(JSON.stringify(payload));
@@ -76,7 +82,7 @@ const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'SAMEORIGIN',
   'Referrer-Policy': 'strict-origin-when-cross-origin',
-  'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+  'Permissions-Policy': 'camera=(), microphone=(self), geolocation=()',
   'Content-Security-Policy': [
     "default-src 'self'",
     "script-src 'self' 'unsafe-inline'",
@@ -289,6 +295,281 @@ function presenceKey(req, viewer, clientId) {
   }
   return 'g:' + c;
 }
+
+/* ---------- 实时语音通话：令牌、在线成员与信令 ---------- */
+function signVoiceToken(u) {
+  const exp = Date.now() + 6 * 3600000;
+  const avatar = typeof u.avatar === 'string' && u.avatar.length <= 12 ? u.avatar : '🎓';
+  const colors = Array.isArray(u.avatarColor) && u.avatarColor.length >= 2 ? u.avatarColor.slice(0, 2) : ['#0f8f83', '#3568ee'];
+  const payload = { uid: String(u.uid), nickname: String(u.nickname || '某同学'), avatar, avatarColor: colors, verified: !!u.verified, role: u.role || 'user', exp };
+  const body = b64url(JSON.stringify(payload));
+  const sig = b64url(crypto.createHmac('sha256', VOICE_TOKEN_SECRET).update('voice:' + body).digest());
+  return { token: 'vk1.' + body + '.' + sig, exp, payload };
+}
+function verifyVoiceToken(req) {
+  try {
+    const raw = String(req.headers['x-xh-voice'] || '').trim();
+    const parts = raw.split('.');
+    if (parts.length !== 3 || parts[0] !== 'vk1') return null;
+    const body = parts[1], sig = parts[2];
+    const expect = b64url(crypto.createHmac('sha256', VOICE_TOKEN_SECRET).update('voice:' + body).digest());
+    const a = Buffer.from(sig), b = Buffer.from(expect);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const payload = JSON.parse(Buffer.from(body.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
+    if (!payload || !payload.uid || !payload.exp || payload.exp <= Date.now()) return null;
+    return payload;
+  } catch (e) { return null; }
+}
+function emptyVoiceState() { return { members: {}, calls: {}, inbox: {}, seq: 1 }; }
+function normalizeVoiceState(d) {
+  if (!d || typeof d !== 'object') return emptyVoiceState();
+  if (!d.members || typeof d.members !== 'object' || Array.isArray(d.members)) d.members = {};
+  if (!d.calls || typeof d.calls !== 'object' || Array.isArray(d.calls)) d.calls = {};
+  if (!d.inbox || typeof d.inbox !== 'object' || Array.isArray(d.inbox)) d.inbox = {};
+  if (!d.seq) d.seq = 1;
+  return d;
+}
+let VOICE_STATE = emptyVoiceState();
+async function fetchVoiceRow() {
+  const base = SUPABASE_URL + '/rest/v1/xh_store';
+  let r = await fetch(base + '?id=eq.' + VOICE_STORE_ID + '&select=data,updated_at', { headers: supaHeaders(), cache: 'no-store' });
+  if (!r.ok) throw new Error('读取语音状态失败（' + r.status + '）');
+  let rows = await r.json();
+  if (!rows || !rows[0]) {
+    const nowIso = new Date().toISOString();
+    const cr = await fetch(base + '?on_conflict=id', {
+      method: 'POST',
+      headers: supaHeaders({ 'Content-Type': 'application/json', 'Prefer': 'resolution=ignore-duplicates,return=minimal' }),
+      body: JSON.stringify({ id: VOICE_STORE_ID, data: emptyVoiceState(), updated_at: nowIso })
+    });
+    if (!cr.ok) throw new Error('初始化语音状态失败（' + cr.status + '）');
+    r = await fetch(base + '?id=eq.' + VOICE_STORE_ID + '&select=data,updated_at', { headers: supaHeaders(), cache: 'no-store' });
+    if (!r.ok) throw new Error('读取语音状态失败（' + r.status + '）');
+    rows = await r.json();
+    if (!rows || !rows[0]) throw new Error('语音状态初始化异常');
+  }
+  return { state: normalizeVoiceState(rows[0].data), updatedAt: rows[0].updated_at };
+}
+async function casVoiceRow(expectedUpdatedAt, state) {
+  const url = SUPABASE_URL + '/rest/v1/xh_store?id=eq.' + VOICE_STORE_ID + '&updated_at=eq.' + encodeURIComponent(String(expectedUpdatedAt));
+  const r = await fetch(url, {
+    method: 'PATCH',
+    headers: supaHeaders({ 'Content-Type': 'application/json', 'Prefer': 'return=representation' }),
+    body: JSON.stringify({ data: state, updated_at: new Date().toISOString() })
+  });
+  if (!r.ok) {
+    const t = await r.text().catch(() => '');
+    throw new Error('更新语音状态失败（' + r.status + '）' + t.slice(0, 100));
+  }
+  const rows = await r.json().catch(() => []);
+  return Array.isArray(rows) && rows.length > 0;
+}
+async function mutateVoice(fn) {
+  if (!USE_SUPABASE) {
+    const draft = JSON.parse(JSON.stringify(VOICE_STATE));
+    const out = fn(draft);
+    VOICE_STATE = draft;
+    return out;
+  }
+  let lastErr = null;
+  for (let i = 0; i < 8; i++) {
+    try {
+      const row = await fetchVoiceRow();
+      const out = fn(row.state);
+      if (await casVoiceRow(row.updatedAt, row.state)) return out;
+    } catch (e) { lastErr = e; }
+    await new Promise(r => setTimeout(r, 25 + Math.floor(Math.random() * 90)));
+  }
+  throw lastErr || new Error('语音服务繁忙，请稍后重试');
+}
+function callHasUid(c, uid) { return !!(c && (c.fromUid === uid || c.toUid === uid)); }
+function callForUid(state, uid, status) {
+  return Object.values(state.calls || {}).find(c => c && c.status === status && callHasUid(c, uid)) || null;
+}
+function statusForUid(state, uid) {
+  if (callForUid(state, uid, 'accepted')) return 'in-call';
+  const ringing = callForUid(state, uid, 'ringing');
+  if (ringing) return ringing.fromUid === uid ? 'calling' : 'ringing';
+  return 'idle';
+}
+function pushVoiceMsg(state, toUid, msg) {
+  if (!toUid) return;
+  const now = Date.now();
+  state.seq = (Number(state.seq) || 1) + 1;
+  const item = { id: 'm' + state.seq.toString(36) + crypto.randomBytes(3).toString('hex'), ts: now, ...msg };
+  if (!Array.isArray(state.inbox[toUid])) state.inbox[toUid] = [];
+  state.inbox[toUid].push(item);
+  if (state.inbox[toUid].length > 80) state.inbox[toUid] = state.inbox[toUid].slice(-80);
+}
+function pruneVoice(state, now) {
+  for (const [uid, m] of Object.entries(state.members || {})) {
+    if (!m || now - Number(m.ts || 0) > VOICE_TTL_MS) delete state.members[uid];
+  }
+  for (const [cid, c] of Object.entries(state.calls || {})) {
+    if (!c) { delete state.calls[cid]; continue; }
+    let expire = false;
+    if (c.status === 'ringing' && now - Number(c.createdAt || 0) > VOICE_RING_TTL_MS) expire = true;
+    if (c.status === 'accepted') {
+      const seen = c.seen || {};
+      const base = Number(c.acceptedAt || c.createdAt || 0);
+      if (now - Number(seen[c.fromUid] || base) > 25000 || now - Number(seen[c.toUid] || base) > 25000) expire = true;
+    }
+    if (now - Number(c.createdAt || 0) > VOICE_MAX_CALL_MS) expire = true;
+    if (expire) {
+      delete state.calls[cid];
+      if (c.status === 'ringing') pushVoiceMsg(state, c.fromUid, { callId: cid, kind: 'missed', payload: {} });
+    }
+  }
+  for (const [uid, list] of Object.entries(state.inbox || {})) {
+    const keep = (Array.isArray(list) ? list : []).filter(m => m && now - Number(m.ts || 0) <= VOICE_MSG_TTL_MS).slice(-80);
+    if (keep.length) state.inbox[uid] = keep; else delete state.inbox[uid];
+  }
+}
+function memberPublic(m) { return { uid: m.uid, nickname: m.nickname, avatar: m.avatar || '👤', avatarColor: m.avatarColor || ['#0f8f83', '#3568ee'], verified: !!m.verified }; }
+function callPublic(c) { return { id: c.id, fromUid: c.fromUid, fromName: c.fromName, toUid: c.toUid, toName: c.toName, status: c.status, createdAt: c.createdAt, acceptedAt: c.acceptedAt || 0 }; }
+function voicePollView(state, uid) {
+  const accepted = callForUid(state, uid, 'accepted');
+  const incoming = Object.values(state.calls || {}).find(c => c && c.status === 'ringing' && c.toUid === uid) || null;
+  const outgoing = Object.values(state.calls || {}).find(c => c && c.status === 'ringing' && c.fromUid === uid) || null;
+  const me = state.members[uid];
+  return {
+    serverTime: Date.now(),
+    self: me ? memberPublic(me) : null,
+    members: Object.values(state.members || {}).map(m => { const p = memberPublic(m); p.status = statusForUid(state, m.uid); p.busy = p.status !== 'idle'; return p; }),
+    active: accepted ? callPublic(accepted) : null,
+    incoming: incoming ? callPublic(incoming) : null,
+    outgoing: outgoing ? callPublic(outgoing) : null,
+    messages: (state.inbox[uid] || []).slice()
+  };
+}
+function putVoiceMember(state, me) {
+  state.members[me.uid] = { uid: me.uid, nickname: me.nickname, avatar: me.avatar, avatarColor: me.avatarColor, verified: !!me.verified, ts: Date.now() };
+}
+async function handleVoiceApi(req, res, path, method) {
+  const me = verifyVoiceToken(req);
+  if (!me) return sendErr(res, 401, '语音登录已过期，请刷新页面后重试');
+  if (method === 'POST' && path === '/api/voice/poll') {
+    let b = {};
+    try { b = await readJsonBody(req); } catch (e) { return bodyError(res, e); }
+    const view = await mutateVoice(state => {
+      const now = Date.now();
+      pruneVoice(state, now);
+      putVoiceMember(state, me);
+      for (const c of Object.values(state.calls || {})) {
+        if (c && c.status === 'accepted' && callHasUid(c, me.uid)) {
+          if (!c.seen || typeof c.seen !== 'object') c.seen = {};
+          c.seen[me.uid] = now;
+        }
+      }
+      pruneVoice(state, now);
+      return voicePollView(state, me.uid);
+    });
+    return sendJson(res, 200, view);
+  }
+  if (method === 'POST' && path === '/api/voice/invite') {
+    let b;
+    try { b = await readJsonBody(req, 64 * 1024); } catch (e) { return bodyError(res, e); }
+    const toUid = cleanStr(b.toUid);
+    if (!/^\d{6,10}$/.test(toUid) || toUid === me.uid) return sendErr(res, 400, '请选择要呼叫的用户');
+    const out = await mutateVoice(state => {
+      const now = Date.now();
+      pruneVoice(state, now);
+      putVoiceMember(state, me);
+      const target = state.members[toUid];
+      if (!target || now - Number(target.ts || 0) > VOICE_TTL_MS) return { error: '对方当前不在线', status: 404 };
+      if (Object.values(state.calls || {}).some(c => callHasUid(c, me.uid))) return { error: '你正在通话或呼叫中，请先结束当前通话', status: 409 };
+      if (Object.values(state.calls || {}).some(c => callHasUid(c, toUid))) return { error: '对方正在通话或等待接听', status: 409 };
+      const c = {
+        id: 'v' + crypto.randomBytes(8).toString('hex'),
+        fromUid: me.uid, fromName: me.nickname, toUid, toName: target.nickname,
+        status: 'ringing', createdAt: now
+      };
+      state.calls[c.id] = c;
+      return { call: callPublic(c) };
+    });
+    if (out.error) return sendErr(res, out.status || 400, out.error);
+    return sendJson(res, 200, { ok: true, call: out.call });
+  }
+  if (method === 'POST' && path === '/api/voice/respond') {
+    let b;
+    try { b = await readJsonBody(req, 64 * 1024); } catch (e) { return bodyError(res, e); }
+    const callId = cleanStr(b.callId), action = cleanStr(b.action);
+    if (!callId || (action !== 'accept' && action !== 'decline')) return sendErr(res, 400, '操作不正确');
+    const out = await mutateVoice(state => {
+      const now = Date.now();
+      pruneVoice(state, now);
+      putVoiceMember(state, me);
+      const c = state.calls[callId];
+      if (!c || c.status !== 'ringing' || c.toUid !== me.uid) return { error: '通话已结束或已被取消', status: 404 };
+      if (action === 'accept') {
+        c.status = 'accepted';
+        c.acceptedAt = now;
+        c.seen = { [c.fromUid]: now, [c.toUid]: now };
+        return { call: callPublic(c) };
+      }
+      delete state.calls[callId];
+      pushVoiceMsg(state, c.fromUid, { fromUid: me.uid, fromName: me.nickname, callId, kind: 'decline', payload: {} });
+      return { declined: true };
+    });
+    if (out.error) return sendErr(res, out.status || 404, out.error);
+    return sendJson(res, 200, { ok: true, ...out });
+  }
+  if (method === 'POST' && path === '/api/voice/signal') {
+    let b;
+    try { b = await readJsonBody(req, 512 * 1024); } catch (e) { return bodyError(res, e); }
+    const callId = cleanStr(b.callId), kind = cleanStr(b.kind);
+    if (!['offer', 'answer', 'candidate'].includes(kind)) return sendErr(res, 400, '信令类型不正确');
+    if (!b.payload || typeof b.payload !== 'object') return sendErr(res, 400, '信令内容为空');
+    const out = await mutateVoice(state => {
+      const now = Date.now();
+      pruneVoice(state, now);
+      putVoiceMember(state, me);
+      const c = state.calls[callId];
+      if (!c || c.status !== 'accepted' || !callHasUid(c, me.uid)) return { error: '通话已结束', status: 404 };
+      const peer = c.fromUid === me.uid ? c.toUid : c.fromUid;
+      pushVoiceMsg(state, peer, { fromUid: me.uid, fromName: me.nickname, callId, kind, payload: b.payload });
+      return { ok: true };
+    });
+    if (out.error) return sendErr(res, out.status || 404, out.error);
+    return sendJson(res, 200, { ok: true });
+  }
+  if (method === 'POST' && path === '/api/voice/hangup') {
+    let b;
+    try { b = await readJsonBody(req, 64 * 1024); } catch (e) { return bodyError(res, e); }
+    const callId = cleanStr(b.callId);
+    const out = await mutateVoice(state => {
+      const now = Date.now();
+      pruneVoice(state, now);
+      putVoiceMember(state, me);
+      const c = state.calls[callId];
+      if (!c || !callHasUid(c, me.uid)) return { ok: true };
+      delete state.calls[callId];
+      const peer = c.fromUid === me.uid ? c.toUid : c.fromUid;
+      pushVoiceMsg(state, peer, { fromUid: me.uid, fromName: me.nickname, callId, kind: 'hangup', payload: {} });
+      return { ok: true };
+    });
+    return sendJson(res, 200, out);
+  }
+  if (method === 'POST' && path === '/api/voice/leave') {
+    let b = {};
+    try { b = await readJsonBody(req); } catch (e) { return bodyError(res, e); }
+    await mutateVoice(state => {
+      const now = Date.now();
+      pruneVoice(state, now);
+      delete state.members[me.uid];
+      for (const [cid, c] of Object.entries(state.calls || {})) {
+        if (!callHasUid(c, me.uid)) continue;
+        delete state.calls[cid];
+        const peer = c.fromUid === me.uid ? c.toUid : c.fromUid;
+        pushVoiceMsg(state, peer, { fromUid: me.uid, fromName: me.nickname, callId: cid, kind: 'hangup', payload: {} });
+      }
+      return { ok: true };
+    });
+    return sendJson(res, 200, { ok: true });
+  }
+  return sendErr(res, 404, '接口不存在');
+}
+
 function validAvatarValue(v) {
   if (AVATARS.includes(v)) return true;
   return typeof v === 'string' && v.length > 0 && v.length <= 200000 && /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(v);
@@ -567,7 +848,7 @@ function corsHeaders() {
   return {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET,POST,PATCH,DELETE,OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-XH-Token, Authorization, Range',
+    'Access-Control-Allow-Headers': 'Content-Type, X-XH-Token, X-XH-Voice, Authorization, Range',
     'Access-Control-Expose-Headers': 'Content-Type, Content-Length, Content-Range, Content-Disposition, Accept-Ranges',
     'Access-Control-Max-Age': '86400'
   };
@@ -614,6 +895,7 @@ function cleanStr(v) { return String(v == null ? '' : v).trim(); }
 async function handleApi(req, res, pathname) {
   const method = req.method || 'GET';
   const path = pathname.replace(/\/+$/, '') || '/';
+  if (path.startsWith('/api/voice/') && path !== '/api/voice/token') return handleVoiceApi(req, res, path, method);
 
   if (method === 'GET' && path === '/healthz') {
     return sendJson(res, 200, {
@@ -632,6 +914,14 @@ async function handleApi(req, res, pathname) {
   if (method === 'GET' && path === '/api/sync') {
     const viewer = authUser(req);
     return sendJson(res, 200, buildSnapshot(viewer));
+  }
+  if (method === 'POST' && path === '/api/voice/token') {
+    const viewer = authUser(req);
+    if (!viewer) return sendErr(res, 401, '请先登录后再使用语音通话');
+    if (viewer.banned || viewer.blocked) return sendErr(res, 403, '账号当前受限，暂时不能使用语音通话');
+    if (!viewer.verified) return sendErr(res, 403, '请先完成实名认证再使用语音通话');
+    const vt = signVoiceToken(viewer);
+    return sendJson(res, 200, { ok: true, token: vt.token, exp: vt.exp });
   }
   if (method === 'POST' && path === '/api/presence/heartbeat') {
     let b;

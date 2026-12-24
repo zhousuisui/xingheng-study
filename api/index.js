@@ -3,6 +3,11 @@
 const { handler, loadStore } = require('../server');
 
 module.exports = async (req, res) => {
+  const pathname = String(req.url || '').split('?')[0];
+  // 语音信令使用轻量独立状态行，不加载整份站点数据，降低轮询延迟与流量
+  if (pathname.startsWith('/api/voice/') && pathname !== '/api/voice/token') {
+    return handler(req, res);
+  }
   try {
     await loadStore();
   } catch (e) {
