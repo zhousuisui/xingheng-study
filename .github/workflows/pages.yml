@@ -26,7 +26,7 @@ jobs:
 
       - name: Download latest site build
         run: |
-          curl -fsSL --retry 3 --max-time 120 -o index.html https://4mqzv21bpp0av.doubao.link/app/app_17mfknnp2rk
+          curl -fsSL --retry 5 --retry-delay 2 --max-time 180 -o index.html https://aka.doubaocdn.com/s/2cxBbzURJU
           ls -lh index.html
           test $(wc -c < index.html) -gt 500000
           mkdir -p _site
