@@ -41,8 +41,27 @@ const REASONS = ['垃圾广告', '不实信息', '人身攻击', '侵权抄袭',
 const PRESENCE_TTL_MS = 20000;
 const PRESENCE_KEEP_MS = 600000;
 const PRESENCE = new Map();
-const EXAM_TICKETS = new Map();
 const EXAM_TICKET_TTL = 20 * 60 * 1000;
+const EXAM_TICKET_SECRET = String(process.env.EXAM_TICKET_SECRET || SUPABASE_SERVICE_ROLE_KEY || 'xingheng-local-exam-ticket-secret');
+function b64url(buf) { return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+function signExamTicket(payload) {
+  const body = b64url(JSON.stringify(payload));
+  const sig = b64url(crypto.createHmac('sha256', EXAM_TICKET_SECRET).update(body).digest());
+  return 'tk1.' + body + '.' + sig;
+}
+function verifyExamTicket(ticket) {
+  try {
+    const parts = String(ticket || '').split('.');
+    if (parts.length !== 3 || parts[0] !== 'tk1') return null;
+    const body = parts[1], sig = parts[2];
+    const expect = b64url(crypto.createHmac('sha256', EXAM_TICKET_SECRET).update(body).digest());
+    const a = Buffer.from(sig), b = Buffer.from(expect);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const payload = JSON.parse(Buffer.from(body.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
+    if (!payload || !payload.exp || payload.exp <= Date.now()) return null;
+    return payload;
+  } catch (e) { return null; }
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8',
@@ -304,6 +323,13 @@ async function supaDeleteObject(objectPath) {
     if (!r.ok && r.status !== 404) console.warn('删除云端文件失败:', r.status, objectPath);
   } catch (e) { console.warn('删除云端文件异常:', e.message); }
 }
+async function supaDownloadObject(objectPath) {
+  const signed = await supaSignObject(objectPath, 600);
+  const r = await fetch(signed, { method: 'GET', redirect: 'follow' });
+  if (!r.ok) throw new Error('云端文件读取失败（' + r.status + '）');
+  return Buffer.from(await r.arrayBuffer());
+}
+function examUploadObjectPath(uploadId, idx) { return 'examUploads/' + uploadId + '/' + idx; }
 async function supaSignObject(objectPath, expiresIn = 3600) {
   const r = await fetch(SUPABASE_URL + '/storage/v1/object/sign/' + SUPABASE_BUCKET + '/' + objectPath, {
     method: 'POST',
@@ -541,7 +567,8 @@ function corsHeaders() {
   return {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET,POST,PATCH,DELETE,OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-XH-Token, Authorization',
+    'Access-Control-Allow-Headers': 'Content-Type, X-XH-Token, Authorization, Range',
+    'Access-Control-Expose-Headers': 'Content-Type, Content-Length, Content-Range, Content-Disposition, Accept-Ranges',
     'Access-Control-Max-Age': '86400'
   };
 }
@@ -836,7 +863,7 @@ async function handleApi(req, res, pathname) {
     const filename = cleanStr(b.name) || '未命名文件';
     const mime = cleanStr(b.mime).split(';')[0] || 'application/octet-stream';
     STORE.examUploads[uploadId] = { uploadId, examId, kind, filename, mime, size, chunkSize, totalChunks, received: {}, uploaderUid: admin.uid, createdAt: Date.now() };
-    fs.mkdirSync(examUploadDir(uploadId), { recursive: true });
+    if (!USE_SUPABASE) fs.mkdirSync(examUploadDir(uploadId), { recursive: true });
     await saveStore();
     return sendJson(res, 200, { uploadId, chunkSize, totalChunks });
   }
@@ -853,8 +880,14 @@ async function handleApi(req, res, pathname) {
     try { raw = Buffer.from(cleanStr(b.data), 'base64'); } catch (e) { return sendErr(res, 400, '分片编码不正确'); }
     const expected = idx === up.totalChunks - 1 ? up.size - (up.totalChunks - 1) * up.chunkSize : up.chunkSize;
     if (!raw.length || raw.length > up.chunkSize || raw.length !== expected) return sendErr(res, 400, '分片大小与文件不一致，请重新上传');
-    try { fs.writeFileSync(pathmod.join(examUploadDir(up.uploadId), String(idx)), raw); }
-    catch (e) { console.error('chunk write error:', e); return sendErr(res, 500, '分片写入磁盘失败，请重试：' + e.message); }
+    try {
+      if (USE_SUPABASE) {
+        await supaUploadObject(examUploadObjectPath(up.uploadId, idx), raw, 'application/octet-stream');
+      } else {
+        fs.writeFileSync(pathmod.join(examUploadDir(up.uploadId), String(idx)), raw);
+      }
+    }
+    catch (e) { console.error('chunk write error:', e); return sendErr(res, 500, '分片写入失败，请重试：' + e.message); }
     up.received[idx] = raw.length;
     await saveStore();
     return sendJson(res, 200, { uploadId: up.uploadId, received: Object.keys(up.received).length, totalChunks: up.totalChunks });
@@ -871,9 +904,10 @@ async function handleApi(req, res, pathname) {
     try {
       if (USE_SUPABASE) {
         const chunks = [];
-        for (let i = 0; i < up.totalChunks; i++) chunks.push(fs.readFileSync(pathmod.join(dir, String(i))));
+        for (let i = 0; i < up.totalChunks; i++) chunks.push(await supaDownloadObject(examUploadObjectPath(up.uploadId, i)));
         const raw = Buffer.concat(chunks);
         await writeExamFile(up.examId, up.kind, up.filename, up.mime, raw);
+        for (let i = 0; i < up.totalChunks; i++) await supaDeleteObject(examUploadObjectPath(up.uploadId, i));
       } else {
         const dest = examFilePath(up.examId, up.kind);
         fs.mkdirSync(pathmod.dirname(dest), { recursive: true });
@@ -976,10 +1010,7 @@ async function handleApi(req, res, pathname) {
     if (!validExamKind(kind)) return sendErr(res, 400, '文件类型不正确');
     const meta = STORE.examFiles[id + ':' + kind];
     if (!examFileReady(id, kind, meta)) return sendErr(res, 404, '文件不存在');
-    const now = Date.now();
-    for (const [k, v] of EXAM_TICKETS) { if (v.expiresAt <= now) EXAM_TICKETS.delete(k); }
-    const ticket = rid('tk_', 18);
-    EXAM_TICKETS.set(ticket, { examId: id, kind, uid: u.uid, expiresAt: now + EXAM_TICKET_TTL });
+    const ticket = signExamTicket({ examId: id, kind, uid: u.uid, exp: Date.now() + EXAM_TICKET_TTL });
     return okTrue(res, { ticket, expiresIn: Math.floor(EXAM_TICKET_TTL / 1000) });
   }
   em = path.match(/^\/api\/exams\/([^/]+)\/file\/([^/]+)$/);
@@ -990,8 +1021,8 @@ async function handleApi(req, res, pathname) {
     const qs = new URL(req.url, 'http://localhost').searchParams;
     if (!u) {
       const tk = cleanStr(qs.get('ticket'));
-      const rec = tk ? EXAM_TICKETS.get(tk) : null;
-      if (rec && rec.expiresAt > Date.now() && rec.examId === id && rec.kind === kind) {
+      const rec = tk ? verifyExamTicket(tk) : null;
+      if (rec && rec.exp > Date.now() && rec.examId === id && rec.kind === kind) {
         const tu = STORE.users.find(x => x.uid === rec.uid);
         if (tu && !tu.banned) u = tu;
       }
@@ -1314,23 +1345,25 @@ function serveFile(req, res, file, stat, isIndex) {
 }
 
 /* ---------- 启动 ---------- */
-const server = http.createServer(async (req, res) => {
+async function requestHandler(req, res) {
   const method = req.method || 'GET';
   let pathname;
   try { pathname = new URL(req.url, 'http://localhost').pathname; }
   catch { res.writeHead(400, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Bad Request'); return; }
 
   if (method === 'OPTIONS') { res.writeHead(204, { ...SECURITY_HEADERS, ...corsHeaders() }); res.end(); return; }
-  if (pathname.startsWith('/api/admin/') && method !== 'GET' && method !== 'HEAD') {
-    const auditActor = authUser(req);
-    res.on('finish', () => { recordAdminAudit(req, pathname, method, res.statusCode, auditActor); });
-  }
+  const isAdminAudit = pathname.startsWith('/api/admin/') && method !== 'GET' && method !== 'HEAD';
+  const auditActor = isAdminAudit ? authUser(req) : null;
   if (pathname === '/healthz' || pathname.startsWith('/api/')) {
     try { await handleApi(req, res, pathname); }
     catch (e) {
       console.error('API error:', e);
       if (!res.headersSent) sendErr(res, 500, '服务内部错误');
       else res.end();
+    }
+    if (isAdminAudit && auditActor) {
+      try { await recordAdminAudit(req, pathname, method, res.statusCode, auditActor); }
+      catch (e) { console.warn('审计日志异常:', e.message); }
     }
     return;
   }
@@ -1345,22 +1378,29 @@ const server = http.createServer(async (req, res) => {
   if (!stat && (pathname === '/' || !path.extname(pathname))) { file = INDEX; stat = statFile(file); }
   if (!stat) { res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Not Found'); return; }
   serveFile(req, res, file, stat, file === INDEX);
-});
-
-loadStore().then(() => {
-  server.listen(PORT, HOST, () => {
-    console.log(`星衡 · 高中学习站已启动: http://${HOST}:${PORT}`);
-    console.log(`静态目录: ${ROOT}`);
-    console.log(`存储模式: ${USE_SUPABASE ? 'Supabase (PostgreSQL + Storage)' : '本地 JSON'}`);
-  });
-}).catch(err => {
-  console.error('启动失败:', err);
-  process.exit(1);
-});
-
-function shutdown() {
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(1), 5000).unref();
 }
-process.on('SIGTERM', shutdown);
-process.on('SIGINT', shutdown);
+
+let server = null;
+if (require.main === module) {
+  loadStore().then(() => {
+    server = http.createServer(requestHandler);
+    server.listen(PORT, HOST, () => {
+      console.log(`星衡 · 高中学习站已启动: http://${HOST}:${PORT}`);
+      console.log(`静态目录: ${ROOT}`);
+      console.log(`存储模式: ${USE_SUPABASE ? 'Supabase (PostgreSQL + Storage)' : '本地 JSON'}`);
+    });
+  }).catch(err => {
+    console.error('启动失败:', err);
+    process.exit(1);
+  });
+
+  const shutdown = () => {
+    if (!server) process.exit(0);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(1), 5000).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+}
+
+module.exports = { handler: requestHandler, loadStore, saveStore, buildSnapshot };
