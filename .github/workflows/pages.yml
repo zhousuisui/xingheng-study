@@ -1,49 +1,11 @@
-name: Deploy Pages
-
+name: Deploy Pages (moved)
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
-
 permissions:
   contents: read
-  pages: write
-  id-token: write
-
-concurrency:
-  group: pages
-  cancel-in-progress: true
-
 jobs:
-  deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  note:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download latest site build
-        run: |
-          curl -fsSL --retry 5 --retry-delay 2 --max-time 180 -o index.html https://aka.doubaocdn.com/s/2cxBbzURJU
-          ls -lh index.html
-          test $(wc -c < index.html) -gt 500000
-          mkdir -p _site
-          cp index.html _site/index.html
-          cp CNAME _site/CNAME
-          touch _site/.nojekyll
-
-      - name: Configure Pages
-        uses: actions/configure-pages@v5
-        with:
-          enablement: true
-
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: _site
-
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+      - name: Note
+        run: echo "Frontend is deployed from zhousuisui/zhousuisui.github.io"
