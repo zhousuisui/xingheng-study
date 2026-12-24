@@ -28,4 +28,4 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add server.js package.json api/index.js vercel.json
-          git diff --cached --quiet || (git commit -m "Add realtime voice signaling backend v3.4.0" && git push)
+          git diff --cached --quiet || (git commit -m "Add realtime voice signaling backend v3.4.0" && git pull --rebase origin main && git push)
