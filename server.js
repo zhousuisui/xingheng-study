@@ -46,6 +46,7 @@ const VOICE_RING_TTL_MS = 40000;
 const VOICE_MAX_CALL_MS = 4 * 3600000;
 const VOICE_MSG_TTL_MS = 60000;
 const VOICE_STORE_ID = 2;
+const TEACHER_STORE_ID = 3;
 const EXAM_TICKET_TTL = 20 * 60 * 1000;
 const EXAM_TICKET_SECRET = String(process.env.EXAM_TICKET_SECRET || SUPABASE_SERVICE_ROLE_KEY || 'xingheng-local-exam-ticket-secret');
 const VOICE_TOKEN_SECRET = String(process.env.VOICE_TOKEN_SECRET || EXAM_TICKET_SECRET);
@@ -382,6 +383,87 @@ async function mutateVoice(fn) {
   }
   throw lastErr || new Error('语音服务繁忙，请稍后重试');
 }
+function emptyTeacherState() { return { boards: [] }; }
+function normalizeTeacherState(d) {
+  if (!d || typeof d !== 'object') return emptyTeacherState();
+  if (!Array.isArray(d.boards)) d.boards = [];
+  return d;
+}
+const TEACHER_FILE = pathmod.join(DATA_DIR, 'teacher-store.json');
+let TEACHER_LOCAL_STATE = null;
+function teacherLocalRead() {
+  if (TEACHER_LOCAL_STATE) return TEACHER_LOCAL_STATE;
+  try {
+    if (fs.existsSync(TEACHER_FILE)) TEACHER_LOCAL_STATE = normalizeTeacherState(JSON.parse(fs.readFileSync(TEACHER_FILE, 'utf8')));
+  } catch (e) { console.warn('读取教师端数据失败:', e.message); }
+  if (!TEACHER_LOCAL_STATE) TEACHER_LOCAL_STATE = emptyTeacherState();
+  return TEACHER_LOCAL_STATE;
+}
+function teacherLocalWrite(state) {
+  TEACHER_LOCAL_STATE = state;
+  fs.mkdirSync(pathmod.dirname(TEACHER_FILE), { recursive: true });
+  const tmp = TEACHER_FILE + '.tmp-' + process.pid;
+  fs.writeFileSync(tmp, JSON.stringify(state), 'utf8');
+  fs.renameSync(tmp, TEACHER_FILE);
+}
+async function fetchTeacherRow() {
+  const base = SUPABASE_URL + '/rest/v1/xh_store';
+  let r = await fetch(base + '?id=eq.' + TEACHER_STORE_ID + '&select=data,updated_at', { headers: supaHeaders(), cache: 'no-store' });
+  if (!r.ok) throw new Error('读取教师端数据失败（' + r.status + '）');
+  let rows = await r.json();
+  if (!rows || !rows[0]) {
+    const nowIso = new Date().toISOString();
+    const cr = await fetch(base + '?on_conflict=id', {
+      method: 'POST',
+      headers: supaHeaders({ 'Content-Type': 'application/json', 'Prefer': 'resolution=ignore-duplicates,return=minimal' }),
+      body: JSON.stringify({ id: TEACHER_STORE_ID, data: emptyTeacherState(), updated_at: nowIso })
+    });
+    if (!cr.ok) throw new Error('初始化教师端数据失败（' + cr.status + '）');
+    r = await fetch(base + '?id=eq.' + TEACHER_STORE_ID + '&select=data,updated_at', { headers: supaHeaders(), cache: 'no-store' });
+    if (!r.ok) throw new Error('读取教师端数据失败（' + r.status + '）');
+    rows = await r.json();
+    if (!rows || !rows[0]) throw new Error('教师端数据初始化异常');
+  }
+  return { state: normalizeTeacherState(rows[0].data), updatedAt: rows[0].updated_at };
+}
+async function casTeacherRow(expectedUpdatedAt, state) {
+  const url = SUPABASE_URL + '/rest/v1/xh_store?id=eq.' + TEACHER_STORE_ID + '&updated_at=eq.' + encodeURIComponent(String(expectedUpdatedAt));
+  const r = await fetch(url, {
+    method: 'PATCH',
+    headers: supaHeaders({ 'Content-Type': 'application/json', 'Prefer': 'return=representation' }),
+    body: JSON.stringify({ data: state, updated_at: new Date().toISOString() })
+  });
+  if (!r.ok) {
+    const t = await r.text().catch(() => '');
+    throw new Error('保存教师端数据失败（' + r.status + '）' + t.slice(0, 100));
+  }
+  const rows = await r.json().catch(() => []);
+  return Array.isArray(rows) && rows.length > 0;
+}
+async function readTeacherState() {
+  if (!USE_SUPABASE) return JSON.parse(JSON.stringify(teacherLocalRead()));
+  const row = await fetchTeacherRow();
+  return row.state;
+}
+async function mutateTeacherState(fn) {
+  if (!USE_SUPABASE) {
+    const draft = normalizeTeacherState(JSON.parse(JSON.stringify(teacherLocalRead())));
+    const out = fn(draft);
+    teacherLocalWrite(draft);
+    return out;
+  }
+  let lastErr = null;
+  for (let i = 0; i < 8; i++) {
+    try {
+      const row = await fetchTeacherRow();
+      const out = fn(row.state);
+      if (await casTeacherRow(row.updatedAt, row.state)) return out;
+    } catch (e) { lastErr = e; }
+    await new Promise(r => setTimeout(r, 30 + Math.floor(Math.random() * 100)));
+  }
+  throw lastErr || new Error('教师端服务繁忙，请稍后重试');
+}
+
 function callHasUid(c, uid) { return !!(c && (c.fromUid === uid || c.toUid === uid)); }
 function callForUid(state, uid, status) {
   return Object.values(state.calls || {}).find(c => c && c.status === status && callHasUid(c, uid)) || null;
@@ -892,10 +974,91 @@ function bodyError(res, e) {
 function cleanStr(v) { return String(v == null ? '' : v).trim(); }
 
 /* ---------- API 路由 ---------- */
+function teacherBoardMeta(b) {
+  const { image, shapes, ...rest } = b;
+  return { ...rest, hasImage: !!image, shapeCount: Array.isArray(shapes) ? shapes.length : 0 };
+}
+async function handleTeacherApi(req, res, path, method) {
+  const user = authUser(req);
+  if (!user) return sendErr(res, 401, '请先登录');
+  if (user.role !== 'teacher' && user.role !== 'admin') return sendErr(res, 403, '教师端仅对教师账号开放，请联系管理员开通教师身份');
+
+  if (method === 'GET' && path === '/api/teacher/boards') {
+    const state = await readTeacherState();
+    const boards = state.boards.filter(b => b && b.ownerUid === user.uid)
+      .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).map(teacherBoardMeta);
+    return sendJson(res, 200, { boards });
+  }
+  let m = path.match(/^\/api\/teacher\/boards\/([^/]+)$/);
+  if (m && method === 'GET') {
+    const id = decodeURIComponent(m[1]);
+    const state = await readTeacherState();
+    const board = state.boards.find(b => b && b.id === id && b.ownerUid === user.uid);
+    if (!board) return sendErr(res, 404, '板书不存在或已删除');
+    return sendJson(res, 200, { board });
+  }
+  if (method === 'POST' && path === '/api/teacher/boards') {
+    let body;
+    try { body = await readJsonBody(req, 4 * 1024 * 1024); } catch (e) { return bodyError(res, e); }
+    const title = (cleanStr(body.title) || '未命名板书').slice(0, 60);
+    const kind = ['question', 'geometry3d', 'blank'].includes(body.kind) ? body.kind : 'question';
+    const image = String(body.image || '');
+    if (!/^data:image\/(png|jpeg|webp);base64,/.test(image)) return sendErr(res, 400, '请先上传有效的题目或图形图片');
+    if (image.length > 3100000) return sendErr(res, 413, '图片体积过大，请压缩后重新上传');
+    let shapes = Array.isArray(body.shapes) ? body.shapes.slice(0, 2500) : [];
+    let shapesJson = '';
+    try { shapesJson = JSON.stringify(shapes); } catch (e) { return sendErr(res, 400, '画板内容格式不正确'); }
+    if (shapesJson.length > 700000) return sendErr(res, 413, '板书批注过多，请导出后清理部分批注再保存');
+    shapes = JSON.parse(shapesJson);
+    const width = Math.max(0, Math.round(Number(body.width) || 0));
+    const height = Math.max(0, Math.round(Number(body.height) || 0));
+    let reqId = String(body.id || '').trim();
+    if (reqId && !/^[A-Za-z0-9_-]{6,64}$/.test(reqId)) reqId = '';
+    const now = Date.now();
+    let saved = null;
+    await mutateTeacherState(state => {
+      let idx = reqId ? state.boards.findIndex(b => b && b.id === reqId) : -1;
+      if (idx >= 0 && state.boards[idx].ownerUid !== user.uid) { idx = -1; reqId = ''; }
+      if (idx < 0) {
+        const mine = state.boards.filter(b => b && b.ownerUid === user.uid);
+        if (mine.length >= 60) throw new Error('教师端最多保存 60 份板书，请先删除不需要的板书');
+        let id = reqId || rid('tb', 8);
+        while (state.boards.some(b => b && b.id === id)) id = rid('tb', 8);
+        const rec = {
+          id, ownerUid: user.uid, ownerName: user.nickname || '', title, kind, image, width, height, shapes,
+          createdAt: now, updatedAt: now
+        };
+        state.boards.push(rec);
+        saved = teacherBoardMeta(rec);
+      } else {
+        const rec = state.boards[idx];
+        rec.title = title; rec.kind = kind; rec.image = image; rec.width = width; rec.height = height; rec.shapes = shapes;
+        rec.ownerName = rec.ownerName || user.nickname || '';
+        rec.updatedAt = now;
+        saved = teacherBoardMeta(rec);
+      }
+    });
+    return sendJson(res, 200, { ok: true, board: saved });
+  }
+  if (m && method === 'DELETE') {
+    const id = decodeURIComponent(m[1]);
+    let removed = false;
+    await mutateTeacherState(state => {
+      const before = state.boards.length;
+      state.boards = state.boards.filter(b => !(b && b.id === id && b.ownerUid === user.uid));
+      removed = state.boards.length !== before;
+    });
+    if (!removed) return sendErr(res, 404, '板书不存在或已删除');
+    return sendJson(res, 200, { ok: true });
+  }
+  return sendErr(res, 404, '接口不存在');
+}
+
 async function handleApi(req, res, pathname) {
   const method = req.method || 'GET';
   const path = pathname.replace(/\/+$/, '') || '/';
   if (path.startsWith('/api/voice/') && path !== '/api/voice/token') return handleVoiceApi(req, res, path, method);
+  if (path.startsWith('/api/teacher/')) return handleTeacherApi(req, res, path, method);
 
   if (method === 'GET' && path === '/healthz') {
     return sendJson(res, 200, {
@@ -1471,11 +1634,16 @@ async function handleApi(req, res, pathname) {
     if (admin.role !== 'admin') return sendErr(res, 403, '当前账号没有管理后台权限');
     let b;
     try { b = await readJsonBody(req); } catch (e) { return bodyError(res, e); }
-    if (b.field !== 'blocked' && b.field !== 'banned') return sendErr(res, 400, '操作类型不正确');
+    if (b.field !== 'blocked' && b.field !== 'banned' && b.field !== 'teacher') return sendErr(res, 400, '操作类型不正确');
     const target = getUserByUid(decodeURIComponent(m[1]));
     if (!target) return sendErr(res, 404, '用户不存在');
     if (target.uid === admin.uid) return sendErr(res, 400, '不能对当前登录的管理员账号执行此操作');
-    if (target.role === 'admin') return sendErr(res, 400, '不能对管理员账号执行拉黑或封禁');
+    if (target.role === 'admin') return sendErr(res, 400, '不能对管理员账号执行此操作');
+    if (b.field === 'teacher') {
+      target.role = b.value ? 'teacher' : 'user';
+      await saveStore();
+      return snapshotResponse(res, admin);
+    }
     target[b.field] = !!b.value;
     if (b.field === 'banned' && b.value) {
       for (const [tok, s] of Object.entries(STORE.sessions)) if (s.userUid === target.uid) delete STORE.sessions[tok];
