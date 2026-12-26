@@ -13,20 +13,24 @@ jobs:
       - uses: actions/checkout@v4
       - name: Download backend files
         run: |
-          curl -fsSL --retry 5 --retry-delay 2 --max-time 180 -o server.js https://aka.doubaocdn.com/s/HksJeUHkPE
-          curl -fsSL --retry 5 --retry-delay 2 --max-time 180 -o package.json https://aka.doubaocdn.com/s/V4VGysinnR
-          mkdir -p api
+          curl -fsSL --retry 5 --retry-delay 2 --max-time 180 -o server.js https://aka.doubaocdn.com/s/U0HpbdqJOX
+          curl -fsSL --retry 5 --retry-delay 2 --max-time 180 -o package.json https://aka.doubaocdn.com/s/UeamTx6i0U
+          mkdir -p api supabase/migrations
           curl -fsSL --retry 5 --retry-delay 2 --max-time 180 -o api/index.js https://aka.doubaocdn.com/s/BtgVtLYEUC
           curl -fsSL --retry 5 --retry-delay 2 --max-time 180 -o vercel.json https://aka.doubaocdn.com/s/SfI6kVmYnF
+          curl -fsSL --retry 5 --retry-delay 2 --max-time 180 -o supabase/migrations/20261226_qingwu_expansion.sql https://aka.doubaocdn.com/s/hsrVff3VaY
           node --check server.js
           node --check api/index.js
-          grep -q '"version": "3.4.1"' package.json
+          grep -q '"version": "3.5.0"' package.json
           grep -q '/api/teacher/boards' server.js
-          grep -q "b.field !== 'teacher'" server.js
-          ls -lh server.js package.json api/index.js vercel.json
+          grep -q '/api/owner/overview' server.js
+          grep -q '/api/ext/state' server.js
+          grep -q 'AI_API_KEY' server.js
+          grep -q 'wrong_questions' supabase/migrations/20261226_qingwu_expansion.sql
+          ls -lh server.js package.json api/index.js vercel.json supabase/migrations/20261226_qingwu_expansion.sql
       - name: Commit files
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add server.js package.json api/index.js vercel.json
-          git diff --cached --quiet || (git commit -m "Add teacher board backend and role management v3.4.1" && git pull --rebase origin main && git push)
+          git add server.js package.json api/index.js vercel.json supabase/migrations/20261226_qingwu_expansion.sql
+          git diff --cached --quiet || (git commit -m "Release Qingwu backend v3.5.0: owner role, extension APIs, migration SQL" && git pull --rebase origin main && git push)
