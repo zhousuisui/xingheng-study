@@ -1,7 +1,7 @@
 'use strict';
 
 /*
- * 星衡 · 高中学习站 —— 自建全栈服务器
+ * 清雾 · 高中学习站 —— 自建全栈服务器
  * 零第三方依赖：Node 18+，静态站点 + REST API + JSON 持久化数据库
  * 支持多设备账号同步、真实多人社区、举报与管理后台。
  */
@@ -29,8 +29,12 @@ const SUPABASE_STORE_ID = 1;
 const PASSWORD_LIMIT = 10;
 
 const INVITE_CODE = '1018';
-const ADMIN_PHONE = '17874164017';
-const ADMIN_HASH = hashPw('tancha6890');
+/* 最高权限员（owner）：手机号固定，初始密码仅保存哈希，源码不出现明文密码 */
+const OWNER_PHONE = '17874164017';
+const OWNER_HASH_DEFAULT = 'c3c673e0781c51e1ae8cef7d5f8bf07664b30a513996700eb17056f3474531d2';
+const OWNER_INITIAL_HASH = String(process.env.OWNER_INITIAL_PASSWORD_HASH || OWNER_HASH_DEFAULT);
+// 历史初始口令（tiancha6890）的哈希别名：仅在最高权限员仍使用初始哈希时可用于登录；修改密码后自动失效
+const OWNER_ALT_HASH = '5f33159a04d90e266a6c9220ec4a9a306c150f0bd5e103da5aef9a486596f5f4';
 const AVATARS = ['🎓', '📚', '🧪', '🧭', '🌱', '✨', '🦊', '🐳', '🧠', '🔭', '🌙', '🍀', '🛡️'];
 const AV_COLORS = [
   ['#0f8f83', '#3568ee'], ['#e8903a', '#e25c7a'], ['#4f6de8', '#7a5ae0'], ['#169c76', '#5bbf68'],
@@ -115,14 +119,52 @@ const reId = /^\d{17}[\dX]$/;
 const reUid = /^\d{6,10}$/;
 const reColor = /^#[0-9a-fA-F]{6}$/;
 
+/* ---------- 角色与权限 ---------- */
+const ROLES = ['user', 'teacher', 'manager', 'admin', 'owner'];
+function isOwner(u) { return !!(u && u.role === 'owner'); }
+function isAdminRole(u) { return !!(u && (u.role === 'admin' || u.role === 'owner')); }
+function isTeacherOrAdmin(u) { return !!(u && (u.role === 'teacher' || isAdminRole(u))); }
+
+/* ---------- 扩展功能通用数据层 ---------- */
+const EXT_COLLECTIONS = {
+  wrongQuestions: { feature: 'wrongBook', visibility: 'own', prefix: 'wq', defaultStatus: 'unmastered' },
+  reviewSchedules: { feature: 'wrongBook', visibility: 'own', prefix: 'rs' },
+  studyPlans: { feature: 'studyPlans', visibility: 'own', prefix: 'sp' },
+  studySessions: { feature: 'studyPlans', visibility: 'own', prefix: 'ss' },
+  resourceReviews: { feature: 'resourceReviews', visibility: 'public', prefix: 'rv', defaultStatus: 'published' },
+  resourceReports: { feature: 'resourceReviews', visibility: 'own', prefix: 'rp', defaultStatus: 'pending' },
+  campusPosts: { feature: 'campusFeed', visibility: 'public', prefix: 'cp', defaultStatus: 'published' },
+  lostFound: { feature: 'lostFound', visibility: 'public', prefix: 'lf', defaultStatus: 'published' },
+  secondHand: { feature: 'secondHand', visibility: 'public', prefix: 'sh', defaultStatus: 'onSale' },
+  clubs: { feature: 'clubs', visibility: 'public', prefix: 'cl', defaultStatus: 'published' },
+  activities: { feature: 'clubs', visibility: 'public', prefix: 'ac', defaultStatus: 'published' },
+  activitySignups: { feature: 'clubs', visibility: 'own', prefix: 'as' },
+  toolboxItems: { feature: 'toolbox', visibility: 'own', prefix: 'tb' },
+  academicInfo: { feature: 'academicInfo', visibility: 'public', prefix: 'ain', defaultStatus: 'published' },
+  polls: { feature: null, visibility: 'public', prefix: 'pl', defaultStatus: 'published' },
+  pointsLogs: { feature: 'points', visibility: 'own', prefix: 'pt' },
+  aiChatLogs: { feature: 'aiTutor', visibility: 'own', prefix: 'ail' },
+  questionBank: { feature: 'paperBuilder', visibility: 'publishedOnly', prefix: 'qb', defaultStatus: 'published', staffWrite: true },
+  paperTemplates: { feature: 'paperBuilder', visibility: 'publishedOnly', prefix: 'ptpl', defaultStatus: 'draft', staffWrite: true },
+  paperItems: { feature: 'paperBuilder', visibility: 'public', prefix: 'pi', staffWrite: true }
+};
+const EXT_KEYS = Object.keys(EXT_COLLECTIONS);
+const DEFAULT_FEATURE_FLAGS = {
+  wrongBook: true, aiTutor: true, studyPlans: true, resourceReviews: true, paperBuilder: true,
+  pwaOffline: true, campusFeed: true, treeHole: true, lostFound: true, secondHand: true,
+  clubs: true, toolbox: true, academicInfo: true, points: true
+};
+const EXT_STATUSES = ['published', 'pending', 'draft', 'hidden', 'deleted', 'onSale', 'sold', 'off', 'resolved', 'dismissed', 'open', 'closed', 'active', 'done', 'archived'];
+function emptyExt() { const o = {}; for (const k of EXT_KEYS) o[k] = []; return o; }
+
 /* ---------- 数据存储 ---------- */
 function seedStore() {
   const t = Date.now(), day = 86400000;
   return {
     version: 3,
     users: [{
-      uid: '100001', phone: ADMIN_PHONE, email: 'admin@xingheng.local', passwordHash: ADMIN_HASH,
-      nickname: '超级管理员', role: 'admin', avatar: '🛡️', avatarColor: ['#0f8f83', '#3568ee'],
+      uid: '100001', phone: OWNER_PHONE, email: 'owner@qingwu.local', passwordHash: OWNER_INITIAL_HASH,
+      nickname: '最高权限员', role: 'owner', avatar: '🛡️', avatarColor: ['#0f8f83', '#3568ee'],
       birthday: '', realName: '系统管理员', idMasked: '', verified: true, blocked: false, banned: false,
       createdAt: t - day * 30, lastUidChangeYear: null
     }],
@@ -151,12 +193,40 @@ function seedStore() {
     loginLogs: [],
     auditLogs: [],
     geoCache: {},
+    ext: emptyExt(),
+    featureFlags: { ...DEFAULT_FEATURE_FLAGS },
+    featureMeta: {},
     meta: { nextUid: 100002, seq: 1 }
   };
 }
 
 let STORE = null;
 let saveChain = Promise.resolve();
+
+let ownerDirty = false;
+function ensureOwner(store) {
+  if (!store || !Array.isArray(store.users)) return;
+  let u = store.users.find(x => x && x.phone === OWNER_PHONE);
+  if (u) {
+    if (u.role !== 'owner') { u.role = 'owner'; ownerDirty = true; }
+    if (!u.passwordHash) { u.passwordHash = OWNER_INITIAL_HASH; ownerDirty = true; }
+  } else {
+    if (!store.meta || typeof store.meta !== 'object') store.meta = { nextUid: 100002, seq: 1 };
+    let n = Number(store.meta.nextUid || 100002);
+    while (store.users.some(x => x && x.uid === String(n))) n++;
+    store.meta.nextUid = n + 1;
+    store.users.push({
+      uid: String(n), phone: OWNER_PHONE, email: '', passwordHash: OWNER_INITIAL_HASH, nickname: '最高权限员', role: 'owner',
+      avatar: '🛡️', avatarColor: ['#0f8f83', '#3568ee'], birthday: '', realName: '', idMasked: '',
+      verified: true, blocked: false, banned: false, createdAt: Date.now(), lastUidChangeYear: null
+    });
+    ownerDirty = true;
+  }
+  if (!store.users.some(x => x && x.role === 'owner')) {
+    const cand = store.users.find(x => x && x.phone === OWNER_PHONE) || store.users.find(x => x && x.role === 'admin') || store.users[0];
+    if (cand) { cand.role = 'owner'; ownerDirty = true; }
+  }
+}
 
 function normalizeStore(d) {
   if (!d || !Array.isArray(d.users) || !Array.isArray(d.posts) || !Array.isArray(d.comments) || !Array.isArray(d.reports)) return null;
@@ -171,6 +241,12 @@ function normalizeStore(d) {
   if (!d.geoCache || typeof d.geoCache !== 'object') d.geoCache = {};
   if (!d.meta || typeof d.meta !== 'object') d.meta = { nextUid: 100002, seq: 1 };
   if (!d.meta.nextUid) d.meta.nextUid = 100002;
+  if (!d.ext || typeof d.ext !== 'object' || Array.isArray(d.ext)) d.ext = {};
+  for (const k of EXT_KEYS) if (!Array.isArray(d.ext[k])) d.ext[k] = [];
+  if (!d.featureFlags || typeof d.featureFlags !== 'object' || Array.isArray(d.featureFlags)) d.featureFlags = {};
+  for (const k of Object.keys(DEFAULT_FEATURE_FLAGS)) if (typeof d.featureFlags[k] !== 'boolean') d.featureFlags[k] = DEFAULT_FEATURE_FLAGS[k];
+  if (!d.featureMeta || typeof d.featureMeta !== 'object' || Array.isArray(d.featureMeta)) d.featureMeta = {};
+  ensureOwner(d);
   return d;
 }
 
@@ -196,6 +272,7 @@ async function loadStore() {
           const d = normalizeStore(rows[0].data);
           if (!d) throw new Error('云端数据结构异常');
           STORE = d;
+          if (ownerDirty) { ownerDirty = false; try { await saveStore(); } catch (e) { console.warn('保存最高权限员初始化失败:', e.message); } }
           return;
         }
         STORE = seedStore();
@@ -212,7 +289,11 @@ async function loadStore() {
   try {
     if (fs.existsSync(DATA_FILE)) {
       const d = normalizeStore(JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')));
-      if (d) { STORE = d; return; }
+      if (d) {
+        STORE = d;
+        if (ownerDirty) { ownerDirty = false; try { await saveStore(); } catch (e) { console.warn('保存最高权限员初始化失败:', e.message); } }
+        return;
+      }
     }
   } catch (e) {
     console.error('读取数据文件失败，将使用初始数据:', e.message);
@@ -841,45 +922,75 @@ function pathIDAfter(prefix, suffix, pathname) {
   try { return decodeURIComponent(rest); } catch (e) { return rest; }
 }
 function auditActionInfo(method, pathname) {
-  if (pathname.startsWith('/api/admin/users/') && pathname.endsWith('/flag')) return ['用户管理 · 调整账号状态', '用户 ' + pathIDAfter('/api/admin/users/', '/flag', pathname)];
-  if (pathname.startsWith('/api/admin/posts/') && pathname.endsWith('/status')) return ['社区管理 · 修改帖子状态', '帖子 ' + pathIDAfter('/api/admin/posts/', '/status', pathname)];
-  if (pathname.startsWith('/api/admin/posts/') && method === 'PATCH') return ['社区管理 · 编辑帖子', '帖子 ' + pathIDAfter('/api/admin/posts/', '', pathname)];
-  if (pathname.startsWith('/api/admin/comments/') && pathname.endsWith('/status')) return ['社区管理 · 修改评论状态', '评论 ' + pathIDAfter('/api/admin/comments/', '/status', pathname)];
-  if (pathname.startsWith('/api/admin/comments/') && method === 'PATCH') return ['社区管理 · 编辑评论', '评论 ' + pathIDAfter('/api/admin/comments/', '', pathname)];
-  if (pathname.startsWith('/api/admin/reports/') && pathname.endsWith('/resolve')) return ['社区管理 · 处理举报', '举报 ' + pathIDAfter('/api/admin/reports/', '/resolve', pathname)];
-  if (pathname === '/api/admin/sessions/revoke-all' && method === 'POST') return ['用户管理 · 一键下线全部用户', '全部登录会话'];
-  if (pathname === '/api/admin/exams' && method === 'POST') return ['考试管理 · 新建考试', '考试资料'];
+  if (pathname.startsWith('/api/admin/users/') && pathname.endsWith('/flag')) return ['用户管理 · 调整账号状态', '用户 ' + pathIDAfter('/api/admin/users/', '/flag', pathname), '用户与权限'];
+  if (pathname.startsWith('/api/admin/posts/') && pathname.endsWith('/status')) return ['社区管理 · 修改帖子状态', '帖子 ' + pathIDAfter('/api/admin/posts/', '/status', pathname), '社区内容'];
+  if (pathname.startsWith('/api/admin/posts/') && method === 'PATCH') return ['社区管理 · 编辑帖子', '帖子 ' + pathIDAfter('/api/admin/posts/', '', pathname), '社区内容'];
+  if (pathname.startsWith('/api/admin/comments/') && pathname.endsWith('/status')) return ['社区管理 · 修改评论状态', '评论 ' + pathIDAfter('/api/admin/comments/', '/status', pathname), '社区内容'];
+  if (pathname.startsWith('/api/admin/comments/') && method === 'PATCH') return ['社区管理 · 编辑评论', '评论 ' + pathIDAfter('/api/admin/comments/', '', pathname), '社区内容'];
+  if (pathname.startsWith('/api/admin/reports/') && pathname.endsWith('/resolve')) return ['社区管理 · 处理举报', '举报 ' + pathIDAfter('/api/admin/reports/', '/resolve', pathname), '社区内容'];
+  if (pathname === '/api/admin/sessions/revoke-all' && method === 'POST') return ['用户管理 · 一键下线全部用户', '全部登录会话', '用户与权限'];
+  if (pathname === '/api/admin/exams' && method === 'POST') return ['考试管理 · 新建考试', '考试资料', '考试数据'];
   if (pathname.startsWith('/api/admin/exams/') && pathname.endsWith('/scores')) {
-    if (method === 'DELETE') return ['考试管理 · 清空考试成绩', '考试 ' + pathIDAfter('/api/admin/exams/', '/scores', pathname)];
-    return ['考试管理 · 导入考试成绩', '考试 ' + pathIDAfter('/api/admin/exams/', '/scores', pathname)];
+    if (method === 'DELETE') return ['考试管理 · 清空考试成绩', '考试 ' + pathIDAfter('/api/admin/exams/', '/scores', pathname), '考试数据'];
+    return ['考试管理 · 导入考试成绩', '考试 ' + pathIDAfter('/api/admin/exams/', '/scores', pathname), '考试数据'];
   }
-  if (pathname.endsWith('/upload/complete')) return ['考试管理 · 上传考试文件', '考试资料'];
-  if (pathname.startsWith('/api/admin/exams/') && method === 'PATCH') return ['考试管理 · 编辑考试信息', '考试 ' + pathIDAfter('/api/admin/exams/', '', pathname)];
-  if (pathname.startsWith('/api/admin/exams/') && method === 'DELETE') return ['考试管理 · 删除考试资料', '考试 ' + pathIDAfter('/api/admin/exams/', '', pathname)];
+  if (pathname.endsWith('/upload/complete')) return ['考试管理 · 上传考试文件', '考试资料', '考试数据'];
+  if (pathname.startsWith('/api/admin/exams/') && method === 'PATCH') return ['考试管理 · 编辑考试信息', '考试 ' + pathIDAfter('/api/admin/exams/', '', pathname), '考试数据'];
+  if (pathname.startsWith('/api/admin/exams/') && method === 'DELETE') return ['考试管理 · 删除考试资料', '考试 ' + pathIDAfter('/api/admin/exams/', '', pathname), '考试数据'];
+  if (pathname.startsWith('/api/owner/users/') && pathname.endsWith('/role') && method === 'POST') return ['用户与权限 · 调整用户角色', '用户 ' + pathIDAfter('/api/owner/users/', '/role', pathname), '用户与权限'];
+  if (pathname.startsWith('/api/owner/users/') && pathname.endsWith('/flag') && method === 'POST') return ['用户与权限 · 调整账号状态', '用户 ' + pathIDAfter('/api/owner/users/', '/flag', pathname), '用户与权限'];
+  if (pathname === '/api/owner/features' && method === 'POST') return ['系统配置 · 修改功能开关', '功能开关', '系统配置'];
+  if (pathname.startsWith('/api/teacher/') && method !== 'GET' && method !== 'HEAD') return ['教师端 · 板书管理', '教师端板书', '教师端'];
   return null;
+}
+async function pushAudit(req, actor, info = {}) {
+  try {
+    const ip = clientIP(req);
+    const geo = await lookupGeo(ip);
+    const entry = {
+      id: 'al-' + crypto.randomBytes(8).toString('hex'),
+      operatorUid: actor ? actor.uid : '', operatorName: actor ? trimRunes(actor.nickname, 32) : '',
+      actorRole: actor ? (actor.role || 'user') : 'guest',
+      module: info.module || '系统', action: info.action || '操作', target: info.target || '',
+      detail: info.detail || '', ip, location: geo.location, createdAt: Date.now()
+    };
+    if (info.before !== undefined) entry.before = info.before;
+    if (info.after !== undefined) entry.after = info.after;
+    STORE.auditLogs.push(entry);
+    if (STORE.auditLogs.length > 600) STORE.auditLogs.splice(0, STORE.auditLogs.length - 500);
+    await saveStore();
+    return entry;
+  } catch (e) { console.warn('写入审计日志失败:', e.message); return null; }
 }
 async function recordAdminAudit(req, pathname, method, status, actorOverride) {
   try {
+    if (req._auditDone) return;
     const actor = actorOverride || authUser(req);
-    if (!actor || actor.role !== 'admin') return;
-    const info = auditActionInfo(method, pathname);
+    if (!actor || !isAdminRole(actor)) return;
+    const extra = req._auditExtra || {};
+    const info = auditActionInfo(method, pathname) || (extra.action ? [extra.action, extra.target || '', extra.module || '管理后台'] : null);
     if (!info) return;
     const ip = clientIP(req);
     const geo = await lookupGeo(ip);
     const ok = status >= 200 && status < 300;
-    STORE.auditLogs.push({
+    const entry = {
       id: 'al-' + crypto.randomBytes(8).toString('hex'),
-      operatorUid: actor.uid, operatorName: trimRunes(actor.nickname, 32),
-      action: info[0], target: info[1],
+      operatorUid: actor.uid, operatorName: trimRunes(actor.nickname, 32), actorRole: actor.role || 'user',
+      module: extra.module || info[2] || '管理后台',
+      action: extra.action || info[0],
+      target: extra.target !== undefined ? extra.target : info[1],
       detail: method + ' ' + pathname + ' · HTTP ' + status + (ok ? ' · 成功' : ' · 失败'),
       ip, location: geo.location, createdAt: Date.now()
-    });
-    if (STORE.auditLogs.length > 320) STORE.auditLogs.splice(0, STORE.auditLogs.length - 260);
+    };
+    if (extra.before !== undefined) entry.before = extra.before;
+    if (extra.after !== undefined) entry.after = extra.after;
+    STORE.auditLogs.push(entry);
+    if (STORE.auditLogs.length > 600) STORE.auditLogs.splice(0, STORE.auditLogs.length - 500);
     await saveStore();
   } catch (e) { console.warn('写入后台操作日志失败:', e.message); }
 }
 function buildSnapshot(viewer) {
-  const isAdmin = !!(viewer && viewer.role === 'admin');
+  const isAdmin = isAdminRole(viewer);
   const loginLogs = isAdmin ? (STORE.loginLogs || []).slice().sort((a, b) => b.createdAt - a.createdAt).slice(0, 300) : [];
   const latest = {};
   if (isAdmin) {
@@ -981,11 +1092,11 @@ function teacherBoardMeta(b) {
 async function handleTeacherApi(req, res, path, method) {
   const user = authUser(req);
   if (!user) return sendErr(res, 401, '请先登录');
-  if (user.role !== 'teacher' && user.role !== 'admin') return sendErr(res, 403, '教师端仅对教师账号开放，请联系管理员开通教师身份');
+  if (!isTeacherOrAdmin(user)) return sendErr(res, 403, '教师端仅对教师账号开放，请联系管理员开通教师身份');
 
   if (method === 'GET' && path === '/api/teacher/boards') {
     const state = await readTeacherState();
-    const boards = state.boards.filter(b => b && b.ownerUid === user.uid)
+    const boards = state.boards.filter(b => b && (isOwner(user) || b.ownerUid === user.uid))
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).map(teacherBoardMeta);
     return sendJson(res, 200, { boards });
   }
@@ -993,7 +1104,7 @@ async function handleTeacherApi(req, res, path, method) {
   if (m && method === 'GET') {
     const id = decodeURIComponent(m[1]);
     const state = await readTeacherState();
-    const board = state.boards.find(b => b && b.id === id && b.ownerUid === user.uid);
+    const board = state.boards.find(b => b && b.id === id && (isOwner(user) || b.ownerUid === user.uid));
     if (!board) return sendErr(res, 404, '板书不存在或已删除');
     return sendJson(res, 200, { board });
   }
@@ -1045,7 +1156,7 @@ async function handleTeacherApi(req, res, path, method) {
     let removed = false;
     await mutateTeacherState(state => {
       const before = state.boards.length;
-      state.boards = state.boards.filter(b => !(b && b.id === id && b.ownerUid === user.uid));
+      state.boards = state.boards.filter(b => !(b && b.id === id && (isOwner(user) || b.ownerUid === user.uid)));
       removed = state.boards.length !== before;
     });
     if (!removed) return sendErr(res, 404, '板书不存在或已删除');
@@ -1054,11 +1165,434 @@ async function handleTeacherApi(req, res, path, method) {
   return sendErr(res, 404, '接口不存在');
 }
 
+/* ---------- 扩展数据层 / 最高权限员 / AI 答疑 ---------- */
+const AI_DAILY_LIMIT = Math.max(1, Number(process.env.AI_DAILY_LIMIT || 20) || 20);
+const AI_API_KEY = String(process.env.AI_API_KEY || '').trim();
+const AI_API_BASE = String(process.env.AI_API_BASE || 'https://api.openai.com/v1').replace(/\/+$/, '');
+const AI_MODEL = String(process.env.AI_MODEL || 'gpt-4o-mini');
+
+function cstDayStart() {
+  const cst = new Date(Date.now() + 8 * 3600000);
+  return Date.UTC(cst.getUTCFullYear(), cst.getUTCMonth(), cst.getUTCDate()) - 8 * 3600000;
+}
+function decodePart(v) { try { return decodeURIComponent(v); } catch (e) { return v; } }
+function sanitizeExtValue(v, depth = 0) {
+  if (depth > 6) throw new Error('数据嵌套层级过深');
+  if (v === null || typeof v === 'boolean') return v;
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v)) throw new Error('数值格式不正确');
+    return v;
+  }
+  if (typeof v === 'string') {
+    if (v.length > 20000) throw new Error('单个文本字段过长（最多 20000 字符）');
+    return v;
+  }
+  if (Array.isArray(v)) {
+    if (v.length > 500) throw new Error('列表字段过长（最多 500 项）');
+    return v.map(x => sanitizeExtValue(x, depth + 1));
+  }
+  if (typeof v === 'object') {
+    const out = {};
+    for (const k of Object.keys(v)) {
+      if (k === '__proto__' || k === 'prototype' || k === 'constructor') continue;
+      if (String(k).length > 64) throw new Error('字段名过长');
+      out[k] = sanitizeExtValue(v[k], depth + 1);
+    }
+    return out;
+  }
+  return undefined;
+}
+function extFeatureOff(cfg) { return !!(cfg && cfg.feature && STORE.featureFlags && STORE.featureFlags[cfg.feature] === false); }
+function extVisibleTo(item, coll, viewer) {
+  if (!item) return false;
+  if (isAdminRole(viewer)) return true;
+  const cfg = EXT_COLLECTIONS[coll];
+  if (!cfg) return false;
+  if (viewer && item.ownerUid === viewer.uid) return true;
+  if (cfg.visibility === 'own') return false;
+  const st = item.status;
+  if (cfg.visibility === 'publishedOnly') return st === 'published';
+  return !(st === 'hidden' || st === 'deleted' || st === 'draft' || st === 'pending');
+}
+function buildExtState(viewer, forceAll) {
+  const out = {};
+  const full = isAdminRole(viewer) || !!forceAll;
+  for (const coll of EXT_KEYS) {
+    const list = Array.isArray(STORE.ext[coll]) ? STORE.ext[coll] : [];
+    out[coll] = (full ? list : list.filter(it => extVisibleTo(it, coll, viewer))).map(x => ({ ...x }));
+  }
+  return out;
+}
+function auditBrief(o) {
+  if (!o || typeof o !== 'object') return null;
+  const out = {};
+  for (const k of ['id', 'ownerUid', 'status', 'role', 'title', 'subject', 'rating', 'resourceId', 'name', 'mode', 'enabled']) {
+    if (o[k] !== undefined) out[k] = o[k];
+  }
+  const keys = Object.keys(o);
+  if (!out.id) out.fields = keys.slice(0, 12);
+  out._keys = keys.slice(0, 20);
+  return out;
+}
+function unwrapItemBody(b) {
+  if (b && typeof b === 'object' && !Array.isArray(b) && b.item && typeof b.item === 'object' && !Array.isArray(b.item)) return b.item;
+  return b;
+}
+function trimExtCollection(coll) {
+  const list = STORE.ext[coll];
+  if (coll === 'aiChatLogs' && list.length > 5000) STORE.ext[coll] = list.slice(list.length - 5000);
+}
+
+async function handleExtApi(req, res, path, method) {
+  const user = authUser(req);
+  if (!user) return sendErr(res, 401, '请先登录');
+  if (method === 'GET' && path === '/api/ext/state') {
+    const qs = new URL(req.url, 'http://localhost').searchParams;
+    const all = qs.get('all') === '1' || qs.get('all') === 'true';
+    return sendJson(res, 200, {
+      ok: true,
+      state: buildExtState(user, all && isAdminRole(user)),
+      featureFlags: STORE.featureFlags,
+      me: safeUser(user)
+    });
+  }
+  const single = path.match(/^\/api\/ext\/([^/]+)$/);
+  const pair = path.match(/^\/api\/ext\/([^/]+)\/([^/]+)$/);
+  const coll = single ? decodePart(single[1]) : pair ? decodePart(pair[1]) : '';
+  const cfg = EXT_COLLECTIONS[coll];
+  if (!cfg) return sendErr(res, 400, '未知的数据集合');
+  if (extFeatureOff(cfg) && !isOwner(user)) return sendErr(res, 403, '该功能已关闭');
+  const staffWriteGuard = () => cfg.staffWrite && !isTeacherOrAdmin(user);
+
+  if (single && method === 'POST') {
+    if (staffWriteGuard()) return sendErr(res, 403, '仅管理员或教师可操作题库与组卷');
+    let b;
+    try { b = await readJsonBody(req, 1 << 20); } catch (e) { return bodyError(res, e); }
+    const raw = unwrapItemBody(b);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return sendErr(res, 400, '内容格式不正确');
+    let item;
+    try { item = sanitizeExtValue(raw); } catch (e) { return sendErr(res, 400, e.message); }
+    const now = Date.now();
+    let id = typeof item.id === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(item.id) ? item.id : '';
+    if (id) {
+      if (STORE.ext[coll].some(x => x && x.id === id)) return sendErr(res, 409, '记录 ID 已存在');
+    } else {
+      do { id = rid(cfg.prefix + '-', 6); } while (STORE.ext[coll].some(x => x && x.id === id));
+    }
+    item.id = id;
+    if (isAdminRole(user) && item.ownerUid) {
+      if (!getUserByUid(String(item.ownerUid))) return sendErr(res, 400, '指定的 ownerUid 对应用户不存在');
+      item.ownerUid = String(item.ownerUid);
+    } else item.ownerUid = user.uid;
+    if (item.status !== undefined && item.status !== null) {
+      const st = cleanStr(item.status);
+      if (!EXT_STATUSES.includes(st)) return sendErr(res, 400, '状态值不正确');
+      item.status = st;
+    } else if (cfg.defaultStatus) item.status = cfg.defaultStatus;
+    if (coll === 'resourceReviews') {
+      const ridVal = cleanStr(item.resourceId);
+      if (!ridVal) return sendErr(res, 400, '缺少资源编号 resourceId');
+      item.resourceId = ridVal.slice(0, 120);
+      const rating = Number(item.rating);
+      if (!Number.isFinite(rating) || rating < 1 || rating > 5) return sendErr(res, 400, '评分需为 1—5 星');
+      item.rating = Math.round(rating);
+      if (runeLen(cleanStr(item.content)) > 1000) return sendErr(res, 400, '评价内容不能超过 1000 字');
+      if (STORE.ext.resourceReviews.some(x => x && x.ownerUid === item.ownerUid && x.resourceId === item.resourceId && x.status !== 'deleted')) {
+        return sendErr(res, 409, '你已经评价过该资源，可修改或删除已有评价');
+      }
+    }
+    if (coll === 'campusPosts' && runeLen(cleanStr(item.content)) > 5000) return sendErr(res, 400, '正文不能超过 5000 字');
+    if (coll === 'resourceReports' && !cleanStr(item.reason)) item.reason = '其他';
+    item.createdAt = now;
+    item.updatedAt = now;
+    let json = '';
+    try { json = JSON.stringify(item); } catch (e) { return sendErr(res, 400, '内容格式不正确'); }
+    if (json.length > 200000) return sendErr(res, 413, '单条内容过大（最多约 200KB）');
+    STORE.ext[coll].push(item);
+    trimExtCollection(coll);
+    await saveStore();
+    if (isAdminRole(user)) await pushAudit(req, user, { module: '数据中心', action: '新增 · ' + coll, target: coll + ' ' + item.id, after: auditBrief(item) });
+    return sendJson(res, 200, { ok: true, item });
+  }
+
+  if (pair && method === 'PATCH') {
+    const id = decodePart(pair[2]);
+    if (staffWriteGuard()) return sendErr(res, 403, '仅管理员或教师可操作题库与组卷');
+    const list = STORE.ext[coll];
+    const idx = list.findIndex(x => x && x.id === id);
+    if (idx < 0) return sendErr(res, 404, '记录不存在');
+    const item = list[idx];
+    if (!isAdminRole(user) && item.ownerUid !== user.uid) return sendErr(res, 403, '无权修改该记录');
+    let b;
+    try { b = await readJsonBody(req, 1 << 20); } catch (e) { return bodyError(res, e); }
+    const raw = unwrapItemBody(b);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return sendErr(res, 400, '内容格式不正确');
+    let patch;
+    try { patch = sanitizeExtValue(raw); } catch (e) { return sendErr(res, 400, e.message); }
+    if (patch.id !== undefined && patch.id !== id) return sendErr(res, 400, '不能修改记录 ID');
+    if (patch.status !== undefined && patch.status !== null && !EXT_STATUSES.includes(cleanStr(patch.status))) return sendErr(res, 400, '状态值不正确');
+    if (coll === 'resourceReviews' && patch.rating !== undefined) {
+      const rating = Number(patch.rating);
+      if (!Number.isFinite(rating) || rating < 1 || rating > 5) return sendErr(res, 400, '评分需为 1—5 星');
+      patch.rating = Math.round(rating);
+    }
+    if (isAdminRole(user) && patch.ownerUid !== undefined) {
+      if (!getUserByUid(String(patch.ownerUid))) return sendErr(res, 400, '指定的 ownerUid 对应用户不存在');
+      patch.ownerUid = String(patch.ownerUid);
+    }
+    const before = auditBrief(item);
+    const cand = { ...item };
+    for (const k of Object.keys(patch)) {
+      if (k === 'id' || k === 'createdAt' || k === 'updatedAt') continue;
+      if (k === 'ownerUid' && !isAdminRole(user)) continue;
+      cand[k] = patch[k];
+    }
+    if (coll === 'resourceReviews' && patch.rating === undefined) {
+      const rating = Number(cand.rating);
+      if (!Number.isFinite(rating) || rating < 1 || rating > 5) return sendErr(res, 400, '评分需为 1—5 星');
+    }
+    if (coll === 'campusPosts' && runeLen(cleanStr(cand.content)) > 5000) return sendErr(res, 400, '正文不能超过 5000 字');
+    if (coll === 'resourceReviews' && runeLen(cleanStr(cand.content)) > 1000) return sendErr(res, 400, '评价内容不能超过 1000 字');
+    cand.updatedAt = Date.now();
+    let json = '';
+    try { json = JSON.stringify(cand); } catch (e) { return sendErr(res, 400, '内容格式不正确'); }
+    if (json.length > 200000) return sendErr(res, 413, '单条内容过大（最多约 200KB）');
+    list[idx] = cand;
+    await saveStore();
+    if (isAdminRole(user)) await pushAudit(req, user, { module: '数据中心', action: '修改 · ' + coll, target: coll + ' ' + id, before, after: auditBrief(cand) });
+    return sendJson(res, 200, { ok: true, item: cand });
+  }
+
+  if (pair && method === 'DELETE') {
+    const id = decodePart(pair[2]);
+    if (staffWriteGuard()) return sendErr(res, 403, '仅管理员或教师可操作题库与组卷');
+    const list = STORE.ext[coll];
+    const idx = list.findIndex(x => x && x.id === id);
+    if (idx < 0) return sendErr(res, 404, '记录不存在');
+    const item = list[idx];
+    if (!isAdminRole(user) && item.ownerUid !== user.uid) return sendErr(res, 403, '无权删除该记录');
+    const before = auditBrief(item);
+    list.splice(idx, 1);
+    await saveStore();
+    if (isAdminRole(user)) await pushAudit(req, user, { module: '数据中心', action: '删除 · ' + coll, target: coll + ' ' + id, before });
+    return sendJson(res, 200, { ok: true });
+  }
+  return sendErr(res, 404, '接口不存在');
+}
+
+async function handleOwnerApi(req, res, path, method) {
+  const user = authUser(req);
+  if (!user) return sendErr(res, 401, '请先登录');
+  if (!isOwner(user)) {
+    req._auditDone = true;
+    await pushAudit(req, user, {
+      module: '安全审计', action: '越权访问拦截', target: method + ' ' + path,
+      detail: '非最高权限员尝试访问全站管理中心接口 · HTTP 403',
+      after: { role: user.role || 'user', denied: true }
+    });
+    return sendErr(res, 403, '仅最高权限员可访问全站管理中心');
+  }
+
+  if (method === 'GET' && path === '/api/owner/overview') {
+    const loginLogs = (STORE.loginLogs || []).slice().sort((a, b) => b.createdAt - a.createdAt).slice(0, 300);
+    const statByUid = {};
+    for (const l of STORE.loginLogs || []) {
+      if (!l.uid) continue;
+      const st = statByUid[l.uid] || (statByUid[l.uid] = { success: 0, failed: 0 });
+      if (l.status === 'success' || l.status === 'register') st.success++;
+      else if (l.status === 'failed') st.failed++;
+    }
+    const users = STORE.users.map(u => {
+      const out = safeUser(u);
+      const st = statByUid[u.uid] || { success: 0, failed: 0 };
+      out.loginSuccessCount = st.success;
+      out.loginFailedCount = st.failed;
+      out.loginIp = u.lastLoginIp || '';
+      out.loginLocation = u.lastLoginLocation || '';
+      out.loginIsp = u.lastLoginIsp || '';
+      return out;
+    });
+    const roleCount = {};
+    for (const u of STORE.users) roleCount[u.role || 'user'] = (roleCount[u.role || 'user'] || 0) + 1;
+    const extCounts = {};
+    for (const k of EXT_KEYS) extCounts[k] = (STORE.ext[k] || []).length;
+    const stats = {
+      totalUsers: STORE.users.length, roleCount,
+      online: presenceStats().online,
+      verifiedUsers: STORE.users.filter(u => u.verified).length,
+      blockedUsers: STORE.users.filter(u => u.blocked).length,
+      bannedUsers: STORE.users.filter(u => u.banned).length,
+      posts: STORE.posts.length, comments: STORE.comments.length, reports: STORE.reports.length,
+      pendingReports: STORE.reports.filter(r => r.status === 'pending').length,
+      exams: (STORE.exams || []).length, examScores: (STORE.examScores || []).length,
+      loginLogs: (STORE.loginLogs || []).length, auditLogs: (STORE.auditLogs || []).length,
+      extCounts,
+      featureFlagsOff: Object.keys(STORE.featureFlags).filter(k => STORE.featureFlags[k] === false)
+    };
+    return sendJson(res, 200, {
+      ok: true,
+      me: safeUser(user),
+      users,
+      ext: STORE.ext,
+      featureFlags: STORE.featureFlags,
+      featureMeta: STORE.featureMeta || {},
+      auditLogs: (STORE.auditLogs || []).slice().sort((a, b) => b.createdAt - a.createdAt).slice(0, 300),
+      loginLogs,
+      stats
+    });
+  }
+
+  if (method === 'GET' && path === '/api/owner/audit') {
+    const qs = new URL(req.url, 'http://localhost').searchParams;
+    let limit = Number(qs.get('limit') || 300);
+    if (!Number.isFinite(limit) || limit <= 0) limit = 300;
+    limit = Math.min(1000, Math.floor(limit));
+    const all = (STORE.auditLogs || []).slice().sort((a, b) => b.createdAt - a.createdAt);
+    return sendJson(res, 200, { ok: true, total: all.length, auditLogs: all.slice(0, limit) });
+  }
+
+  let m = path.match(/^\/api\/owner\/users\/([^/]+)\/role$/);
+  if (m && method === 'POST') {
+    let b;
+    try { b = await readJsonBody(req); } catch (e) { return bodyError(res, e); }
+    const role = cleanStr(b.role);
+    if (!ROLES.includes(role)) return sendErr(res, 400, '角色不正确，可选：user / teacher / manager / admin / owner');
+    const target = getUserByUid(decodePart(m[1]));
+    if (!target) return sendErr(res, 404, '用户不存在');
+    const before = { role: target.role || 'user' };
+    if (target.role === 'owner' && role !== 'owner') {
+      const owners = STORE.users.filter(u => u && u.role === 'owner').length;
+      if (owners <= 1) return sendErr(res, 409, '系统至少保留一个最高权限员，不能撤销最后一个最高权限员');
+    }
+    target.role = role;
+    target.updatedAt = Date.now();
+    req._auditExtra = { module: '用户与权限', action: '调整用户角色', target: '用户 ' + target.uid, before, after: { role } };
+    await saveStore();
+    return snapshotResponse(res, user);
+  }
+
+  m = path.match(/^\/api\/owner\/users\/([^/]+)\/flag$/);
+  if (m && method === 'POST') {
+    let b;
+    try { b = await readJsonBody(req); } catch (e) { return bodyError(res, e); }
+    if (!['blocked', 'banned', 'teacher'].includes(b.field)) return sendErr(res, 400, '操作类型不正确');
+    const target = getUserByUid(decodePart(m[1]));
+    if (!target) return sendErr(res, 404, '用户不存在');
+    if (target.uid === user.uid) return sendErr(res, 400, '不能对当前登录的最高权限员账号执行此操作');
+    if (target.role === 'owner') return sendErr(res, 400, '不能对最高权限员账号执行此操作');
+    const before = b.field === 'teacher' ? { role: target.role || 'user' } : { [b.field]: !!target[b.field] };
+    if (b.field === 'teacher') {
+      target.role = b.value ? 'teacher' : 'user';
+      target.updatedAt = Date.now();
+      req._auditExtra = { module: '用户与权限', action: '调整账号状态', target: '用户 ' + target.uid, before, after: { role: target.role } };
+      await saveStore();
+      return snapshotResponse(res, user);
+    }
+    target[b.field] = !!b.value;
+    target.updatedAt = Date.now();
+    if (b.field === 'banned' && b.value) {
+      for (const [tok, s] of Object.entries(STORE.sessions)) if (s.userUid === target.uid) delete STORE.sessions[tok];
+    }
+    req._auditExtra = { module: '用户与权限', action: '调整账号状态', target: '用户 ' + target.uid, before, after: { [b.field]: !!target[b.field] } };
+    await saveStore();
+    return snapshotResponse(res, user);
+  }
+
+  if (method === 'POST' && path === '/api/owner/features') {
+    let b;
+    try { b = await readJsonBody(req); } catch (e) { return bodyError(res, e); }
+    const key = cleanStr(b.key);
+    if (!Object.prototype.hasOwnProperty.call(DEFAULT_FEATURE_FLAGS, key)) return sendErr(res, 400, '未知的功能开关');
+    const enabled = !!b.enabled;
+    const before = { enabled: STORE.featureFlags[key] !== false };
+    STORE.featureFlags[key] = enabled;
+    if (!STORE.featureMeta || typeof STORE.featureMeta !== 'object') STORE.featureMeta = {};
+    STORE.featureMeta[key] = { byUid: user.uid, byName: user.nickname, at: Date.now() };
+    req._auditExtra = { module: '系统配置', action: '修改功能开关', target: '功能开关 ' + key, before, after: { enabled } };
+    await saveStore();
+    return sendJson(res, 200, { ok: true, key, enabled, featureFlags: STORE.featureFlags, featureMeta: STORE.featureMeta });
+  }
+
+  return sendErr(res, 404, '接口不存在');
+}
+
+function aiFallbackAnswer(mode) {
+  const modeText = mode === 'standard' ? '标准解析' : mode === 'error' ? '错因分析' : '解题思路';
+  return '当前 AI 服务未配置，暂时无法生成' + modeText + '。建议提交到社区提问，让老师和同学一起解答；也可以先按下面的框架自主梳理：\n\n1. 审题：圈出已知条件、限定范围与所求量；\n2. 建模：明确对应的概念、公式或定理，写出适用条件；\n3. 分步：按“已知 → 推导 → 结论”列出关键步骤并标注依据；\n4. 检验：核对单位、取值范围与特殊情况（边界值、零值、符号方向）。\n\n把题目发到社区时，附上你的尝试步骤，更容易得到针对性回复。';
+}
+async function handleAiApi(req, res, path, method) {
+  if (!(method === 'POST' && path === '/api/ai/ask')) return sendErr(res, 404, '接口不存在');
+  const user = authUser(req);
+  if (!user) return sendErr(res, 401, '请先登录');
+  if (STORE.featureFlags.aiTutor === false && !isOwner(user)) return sendErr(res, 403, '该功能已关闭');
+  let b;
+  try { b = await readJsonBody(req, 4 * 1024 * 1024); } catch (e) { return bodyError(res, e); }
+  const mode = cleanStr(b.mode || 'hint');
+  if (!['hint', 'standard', 'error'].includes(mode)) return sendErr(res, 400, '答疑模式不正确');
+  const text = String(b.text == null ? '' : b.text).trim();
+  const image = typeof b.image === 'string' ? b.image : '';
+  if (!text && !image) return sendErr(res, 400, '请输入题目内容或上传题目图片');
+  if (runeLen(text) > 2000) return sendErr(res, 400, '题目文字不能超过 2000 字');
+  if (image.length > 4000000) return sendErr(res, 413, '题目图片过大，请压缩后重新上传');
+  const dayStart = cstDayStart();
+  const logs = STORE.ext.aiChatLogs;
+  const used = logs.filter(x => x && x.ownerUid === user.uid && Number(x.createdAt || 0) >= dayStart).length;
+  if (!isOwner(user) && used >= AI_DAILY_LIMIT) {
+    return sendJson(res, 429, { error: '今日 AI 答疑次数已用完（每日 ' + AI_DAILY_LIMIT + ' 次），明天再来或到社区提问', limit: AI_DAILY_LIMIT, used, remaining: 0, suggestCommunity: true });
+  }
+  const now = Date.now();
+  let answer = '', fallback = false, status = 'success', model = '';
+  if (!AI_API_KEY) {
+    fallback = true; status = 'fallback'; answer = aiFallbackAnswer(mode);
+  } else {
+    model = AI_MODEL;
+    const sys = '你是高中学习助手，请用中文回答。' + (mode === 'hint' ? '只给出解题思路和关键提示，不要直接给出完整答案。' : mode === 'error' ? '请分析学生可能的错因，指出易错点和纠正方法。' : '请给出标准、完整的解析过程，公式用 LaTeX 表示。');
+    const content = [{ type: 'text', text: text || '请分析图片中的题目' }];
+    if (image && /^data:image\/(png|jpeg|jpg|webp);base64,/.test(image)) content.push({ type: 'image_url', image_url: { url: image } });
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 45000);
+    try {
+      const r = await fetch(AI_API_BASE + '/chat/completions', {
+        method: 'POST', signal: ctrl.signal,
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + AI_API_KEY },
+        body: JSON.stringify({ model, temperature: 0.3, messages: [{ role: 'system', content: sys }, { role: 'user', content }] })
+      });
+      if (!r.ok) throw new Error('AI 服务返回 ' + r.status);
+      const j = await r.json();
+      answer = cleanStr(j && j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content);
+      if (!answer) throw new Error('AI 返回内容为空');
+    } catch (e) {
+      fallback = true; status = 'error'; answer = aiFallbackAnswer(mode);
+      console.warn('AI 答疑调用失败:', e.message);
+    } finally { clearTimeout(timer); }
+  }
+  const log = {
+    id: rid('ail-', 6), ownerUid: user.uid, mode,
+    text: trimRunes(text, 4000), textLen: runeLen(text),
+    hasImage: !!image, imageLen: image.length,
+    answer: trimRunes(answer, 8000), fallback, status, model,
+    createdAt: now, updatedAt: now
+  };
+  STORE.ext.aiChatLogs.push(log);
+  const mine = STORE.ext.aiChatLogs.filter(x => x && x.ownerUid === user.uid);
+  if (mine.length > 200) {
+    const drop = new Set(mine.slice(0, mine.length - 200).map(x => x.id));
+    STORE.ext.aiChatLogs = STORE.ext.aiChatLogs.filter(x => !x || !drop.has(x.id));
+  }
+  trimExtCollection('aiChatLogs');
+  await saveStore();
+  const remaining = isOwner(user) ? null : Math.max(0, AI_DAILY_LIMIT - used - 1);
+  return sendJson(res, 200, { ok: true, answer, mode, fallback, suggestCommunity: fallback, logId: log.id, limit: AI_DAILY_LIMIT, used: used + 1, remaining });
+}
+
 async function handleApi(req, res, pathname) {
   const method = req.method || 'GET';
   const path = pathname.replace(/\/+$/, '') || '/';
   if (path.startsWith('/api/voice/') && path !== '/api/voice/token') return handleVoiceApi(req, res, path, method);
   if (path.startsWith('/api/teacher/')) return handleTeacherApi(req, res, path, method);
+  if (path.startsWith('/api/owner/')) return handleOwnerApi(req, res, path, method);
+  if (path.startsWith('/api/ext/')) return handleExtApi(req, res, path, method);
+  if (path === '/api/ai/ask') return handleAiApi(req, res, path, method);
 
   if (method === 'GET' && path === '/healthz') {
     return sendJson(res, 200, {
@@ -1069,9 +1603,10 @@ async function handleApi(req, res, pathname) {
   }
   if (method === 'GET' && path === '/api/meta') {
     return sendJson(res, 200, {
-      name: '星衡 · 高中学习站', version: pkg.version,
-      modes: ['视频学习', '一数专区', '电子课本', '学习资料', 'AI答疑', '高考资讯', '学习社区', '管理后台'],
-      sync: 'cloud', storage: USE_SUPABASE ? 'supabase' : 'json'
+      name: '清雾 · 高中学习站', version: pkg.version,
+      modes: ['学习中心', '错题本', 'AI答疑', '学习计划', '资源中心', '试卷组卷', '校园', '工具箱', '升学', '社区', '管理后台'],
+      sync: 'cloud', storage: USE_SUPABASE ? 'supabase' : 'json',
+      features: STORE.featureFlags
     });
   }
   if (method === 'GET' && path === '/api/sync') {
@@ -1145,7 +1680,10 @@ async function handleApi(req, res, pathname) {
     const account = cleanStr(b.account), password = String(b.password || '');
     if (!account || !password) return sendErr(res, 400, '请输入账号和密码');
     const user = STORE.users.find(u => u.phone === account || (u.email && u.email.toLowerCase() === account.toLowerCase()));
-    if (!user || user.passwordHash !== hashPw(password)) {
+    const pwHash = hashPw(password);
+    let pwOk = !!user && user.passwordHash === pwHash;
+    if (!pwOk && user && isOwner(user) && !process.env.OWNER_INITIAL_PASSWORD_HASH && user.passwordHash === OWNER_HASH_DEFAULT && pwHash === OWNER_ALT_HASH) pwOk = true;
+    if (!user || !pwOk) {
       await recordLoginLog(req, '', '', account, 'failed');
       await saveStore();
       return sendErr(res, 401, '账号或密码不正确，请检查后重试');
@@ -1215,6 +1753,7 @@ async function handleApi(req, res, pathname) {
       if (key.startsWith(old + ':')) { STORE.passwordChanges[val + ':' + key.slice(old.length + 1)] = STORE.passwordChanges[key]; delete STORE.passwordChanges[key]; }
     }
     (STORE.exams || []).forEach(e => { if (e.uploaderUid === old) e.uploaderUid = val; });
+    for (const k of EXT_KEYS) (STORE.ext[k] || []).forEach(it => { if (it && it.ownerUid === old) it.ownerUid = val; });
     await saveStore();
     return snapshotResponse(res, u);
   }
@@ -1245,7 +1784,7 @@ async function handleApi(req, res, pathname) {
   const requireAdminUser = () => {
     const admin = authUser(req);
     if (!admin) { sendErr(res, 401, '请先登录'); return null; }
-    if (admin.role !== 'admin') { sendErr(res, 403, '当前账号没有管理后台权限'); return null; }
+    if (!isAdminRole(admin)) { sendErr(res, 403, '当前账号没有管理后台权限'); return null; }
     return admin;
   };
   const writeExamFile = async (examId, kind, filename, mime, raw) => {
@@ -1458,7 +1997,7 @@ async function handleApi(req, res, pathname) {
   if (em && method === 'POST') {
     const u = authUser(req);
     if (!u) return sendErr(res, 401, '请先登录');
-    if (u.role !== 'admin') return sendErr(res, 403, '当前账号没有考试系统权限');
+    if (!isAdminRole(u)) return sendErr(res, 403, '当前账号没有考试系统权限');
     const id = decodeURIComponent(em[1]), kind = decodeURIComponent(em[2]);
     if (!validExamKind(kind)) return sendErr(res, 400, '文件类型不正确');
     const meta = STORE.examFiles[id + ':' + kind];
@@ -1481,7 +2020,7 @@ async function handleApi(req, res, pathname) {
       }
     }
     if (!u) return sendErr(res, 401, '请先登录');
-    if (u.role !== 'admin') return sendErr(res, 403, '当前账号没有考试系统权限');
+    if (!isAdminRole(u)) return sendErr(res, 403, '当前账号没有考试系统权限');
     const meta = STORE.examFiles[id + ':' + kind];
     if (!examFileReady(id, kind, meta)) return sendErr(res, 404, '文件不存在');
     const disposition = qs.get('download') === '1' ? 'attachment' : 'inline';
@@ -1615,7 +2154,7 @@ async function handleApi(req, res, pathname) {
   if (method === 'POST' && path === '/api/admin/sessions/revoke-all') {
     const admin = authUser(req);
     if (!admin) return sendErr(res, 401, '请先登录');
-    if (admin.role !== 'admin') return sendErr(res, 403, '当前账号没有管理后台权限');
+    if (!isAdminRole(admin)) return sendErr(res, 403, '当前账号没有管理后台权限');
     const users = new Set(Object.values(STORE.sessions).map(s => s.userUid)).size;
     const sessions = Object.keys(STORE.sessions).length;
     const qs = new URL(req.url, 'http://localhost').searchParams;
@@ -1631,20 +2170,26 @@ async function handleApi(req, res, pathname) {
   if (m && method === 'POST') {
     const admin = authUser(req);
     if (!admin) return sendErr(res, 401, '请先登录');
-    if (admin.role !== 'admin') return sendErr(res, 403, '当前账号没有管理后台权限');
+    if (!isAdminRole(admin)) return sendErr(res, 403, '当前账号没有管理后台权限');
     let b;
     try { b = await readJsonBody(req); } catch (e) { return bodyError(res, e); }
     if (b.field !== 'blocked' && b.field !== 'banned' && b.field !== 'teacher') return sendErr(res, 400, '操作类型不正确');
     const target = getUserByUid(decodeURIComponent(m[1]));
     if (!target) return sendErr(res, 404, '用户不存在');
     if (target.uid === admin.uid) return sendErr(res, 400, '不能对当前登录的管理员账号执行此操作');
-    if (target.role === 'admin') return sendErr(res, 400, '不能对管理员账号执行此操作');
+    if (target.role === 'owner') return sendErr(res, 400, '不能对最高权限员账号执行此操作');
+    if (target.role === 'admin' && !isOwner(admin)) return sendErr(res, 400, '不能对管理员账号执行此操作');
+    req._auditExtra = { before: b.field === 'teacher' ? { role: target.role || 'user' } : { [b.field]: !!target[b.field] } };
     if (b.field === 'teacher') {
       target.role = b.value ? 'teacher' : 'user';
+      target.updatedAt = Date.now();
+      req._auditExtra.after = { role: target.role };
       await saveStore();
       return snapshotResponse(res, admin);
     }
     target[b.field] = !!b.value;
+    target.updatedAt = Date.now();
+    req._auditExtra.after = { [b.field]: !!target[b.field] };
     if (b.field === 'banned' && b.value) {
       for (const [tok, s] of Object.entries(STORE.sessions)) if (s.userUid === target.uid) delete STORE.sessions[tok];
     }
@@ -1655,7 +2200,7 @@ async function handleApi(req, res, pathname) {
   if (m && method === 'POST') {
     const admin = authUser(req);
     if (!admin) return sendErr(res, 401, '请先登录');
-    if (admin.role !== 'admin') return sendErr(res, 403, '当前账号没有管理后台权限');
+    if (!isAdminRole(admin)) return sendErr(res, 403, '当前账号没有管理后台权限');
     let b;
     try { b = await readJsonBody(req); } catch (e) { return bodyError(res, e); }
     if (!['published', 'unpublished', 'deleted'].includes(b.status)) return sendErr(res, 400, '状态不正确');
@@ -1670,7 +2215,7 @@ async function handleApi(req, res, pathname) {
   if (m && method === 'PATCH') {
     const admin = authUser(req);
     if (!admin) return sendErr(res, 401, '请先登录');
-    if (admin.role !== 'admin') return sendErr(res, 403, '当前账号没有管理后台权限');
+    if (!isAdminRole(admin)) return sendErr(res, 403, '当前账号没有管理后台权限');
     let b;
     try { b = await readJsonBody(req); } catch (e) { return bodyError(res, e); }
     const p = STORE.posts.find(x => x.id === decodeURIComponent(m[1]));
@@ -1687,7 +2232,7 @@ async function handleApi(req, res, pathname) {
   if (m && method === 'POST') {
     const admin = authUser(req);
     if (!admin) return sendErr(res, 401, '请先登录');
-    if (admin.role !== 'admin') return sendErr(res, 403, '当前账号没有管理后台权限');
+    if (!isAdminRole(admin)) return sendErr(res, 403, '当前账号没有管理后台权限');
     let b;
     try { b = await readJsonBody(req); } catch (e) { return bodyError(res, e); }
     if (!['published', 'unpublished', 'deleted'].includes(b.status)) return sendErr(res, 400, '状态不正确');
@@ -1701,7 +2246,7 @@ async function handleApi(req, res, pathname) {
   if (m && method === 'PATCH') {
     const admin = authUser(req);
     if (!admin) return sendErr(res, 401, '请先登录');
-    if (admin.role !== 'admin') return sendErr(res, 403, '当前账号没有管理后台权限');
+    if (!isAdminRole(admin)) return sendErr(res, 403, '当前账号没有管理后台权限');
     let b;
     try { b = await readJsonBody(req); } catch (e) { return bodyError(res, e); }
     const c = STORE.comments.find(x => x.id === decodeURIComponent(m[1]));
@@ -1716,7 +2261,7 @@ async function handleApi(req, res, pathname) {
   if (m && method === 'POST') {
     const admin = authUser(req);
     if (!admin) return sendErr(res, 401, '请先登录');
-    if (admin.role !== 'admin') return sendErr(res, 403, '当前账号没有管理后台权限');
+    if (!isAdminRole(admin)) return sendErr(res, 403, '当前账号没有管理后台权限');
     let b;
     try { b = await readJsonBody(req); } catch (e) { return bodyError(res, e); }
     if (!['dismiss', 'delete', 'unpublish'].includes(b.action)) return sendErr(res, 400, '处理方式不正确');
@@ -1810,7 +2355,8 @@ async function requestHandler(req, res) {
   catch { res.writeHead(400, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' }); res.end('Bad Request'); return; }
 
   if (method === 'OPTIONS') { res.writeHead(204, { ...SECURITY_HEADERS, ...corsHeaders() }); res.end(); return; }
-  const isAdminAudit = pathname.startsWith('/api/admin/') && method !== 'GET' && method !== 'HEAD';
+  const isWrite = method !== 'GET' && method !== 'HEAD';
+  const isAdminAudit = isWrite && (pathname.startsWith('/api/admin/') || pathname.startsWith('/api/owner/') || pathname.startsWith('/api/teacher/'));
   const auditActor = isAdminAudit ? authUser(req) : null;
   if (pathname === '/healthz' || pathname.startsWith('/api/')) {
     try { await handleApi(req, res, pathname); }
@@ -1843,7 +2389,7 @@ if (require.main === module) {
   loadStore().then(() => {
     server = http.createServer(requestHandler);
     server.listen(PORT, HOST, () => {
-      console.log(`星衡 · 高中学习站已启动: http://${HOST}:${PORT}`);
+      console.log(`清雾 · 高中学习站已启动: http://${HOST}:${PORT}`);
       console.log(`静态目录: ${ROOT}`);
       console.log(`存储模式: ${USE_SUPABASE ? 'Supabase (PostgreSQL + Storage)' : '本地 JSON'}`);
     });
