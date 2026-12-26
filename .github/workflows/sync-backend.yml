@@ -17,7 +17,6 @@ jobs:
           curl -fsSL --retry 5 --retry-delay 2 --max-time 180 -o package.json https://aka.doubaocdn.com/s/UeamTx6i0U
           mkdir -p api supabase/migrations
           curl -fsSL --retry 5 --retry-delay 2 --max-time 180 -o api/index.js https://aka.doubaocdn.com/s/BtgVtLYEUC
-          curl -fsSL --retry 5 --retry-delay 2 --max-time 180 -o vercel.json https://aka.doubaocdn.com/s/SfI6kVmYnF
           curl -fsSL --retry 5 --retry-delay 2 --max-time 180 -o supabase/migrations/20261226_qingwu_expansion.sql https://aka.doubaocdn.com/s/hsrVff3VaY
           node --check server.js
           node --check api/index.js
@@ -27,10 +26,11 @@ jobs:
           grep -q '/api/ext/state' server.js
           grep -q 'AI_API_KEY' server.js
           grep -q 'wrong_questions' supabase/migrations/20261226_qingwu_expansion.sql
+          cat vercel.json
           ls -lh server.js package.json api/index.js vercel.json supabase/migrations/20261226_qingwu_expansion.sql
       - name: Commit files
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add server.js package.json api/index.js vercel.json supabase/migrations/20261226_qingwu_expansion.sql
+          git add server.js package.json api/index.js supabase/migrations/20261226_qingwu_expansion.sql
           git diff --cached --quiet || (git commit -m "Release Qingwu backend v3.5.0: owner role, extension APIs, migration SQL" && git pull --rebase origin main && git push)
