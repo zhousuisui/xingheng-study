@@ -1,6 +1,6 @@
 {
   "name": "qingwu-study",
-  "version": "3.5.0",
+  "version": "3.5.1",
   "private": true,
   "description": "清雾 · 高中学习站 自建全栈服务器（静态站点 + 多设备同步 API + 真实多人社区 + 扩展数据层）",
   "main": "server.js",

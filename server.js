@@ -1168,8 +1168,8 @@ async function handleTeacherApi(req, res, path, method) {
 /* ---------- 扩展数据层 / 最高权限员 / AI 答疑 ---------- */
 const AI_DAILY_LIMIT = Math.max(1, Number(process.env.AI_DAILY_LIMIT || 20) || 20);
 const AI_API_KEY = String(process.env.AI_API_KEY || '').trim();
-const AI_API_BASE = String(process.env.AI_API_BASE || 'https://api.openai.com/v1').replace(/\/+$/, '');
-const AI_MODEL = String(process.env.AI_MODEL || 'gpt-4o-mini');
+const AI_API_BASE = String(process.env.AI_API_BASE || 'https://api.deepseek.com').replace(/\/+$/, '');
+const AI_MODEL = String(process.env.AI_MODEL || 'deepseek-flash');
 
 function cstDayStart() {
   const cst = new Date(Date.now() + 8 * 3600000);
