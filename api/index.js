@@ -1,7 +1,7 @@
 'use strict';
 
 const { handler, loadStore } = require('../server');
-const sniffHandler = require('./sniff');
+const sniffHandler = require('./fanqie');
 
 module.exports = async (req, res) => {
   const pathname = String(req.url || '').split('?')[0];
